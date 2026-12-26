@@ -927,7 +927,7 @@ mod tests {
         };
         assert!(!WebFetchTool.needs_confirmation(&json!({ "url": "https://docs.rs/serde" }), &ctx));
         assert!(!WebFetchTool.needs_confirmation(&json!({ "prompt": "read https://example.org/page please" }), &ctx));
-        assert!(!WebFetchTool.needs_confirmation(&json!({ "url": "https://github.com/sluisr/corex/commits/main/" }), &ctx));
+        assert!(!WebFetchTool.needs_confirmation(&json!({ "url": "https://github.com/bathypelagic-oss/corex/commits/main/" }), &ctx));
     }
 
     #[test]

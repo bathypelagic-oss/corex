@@ -750,8 +750,8 @@ use corex_core::types::ToolCall;
             Some("https://corex.sluisr.com".to_string())
         );
         assert_eq!(
-            find_url_in_line("Visit https://github.com/sluisr/corex/issues.", None),
-            Some("https://github.com/sluisr/corex/issues".to_string())
+            find_url_in_line("Visit https://github.com/bathypelagic-oss/corex/issues.", None),
+            Some("https://github.com/bathypelagic-oss/corex/issues".to_string())
         );
         assert_eq!(
             find_url_in_line("Active Model: deepseek-flash", None),

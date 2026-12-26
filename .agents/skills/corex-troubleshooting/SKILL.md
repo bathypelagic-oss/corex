@@ -212,6 +212,6 @@ cx
 
 ## Still Not Working?
 
-- **GitHub Issues:** [github.com/sluisr/corex/issues](https://github.com/sluisr/corex/issues)
+- **GitHub Issues:** [github.com/bathypelagic-oss/corex/issues](https://github.com/bathypelagic-oss/corex/issues)
   - Attach the relevant section of `~/.corex/logs/corex-forensic-YYYY-MM-DD.log`
 - **Discord:** [discord.gg/MGMt6M6Yx](https://discord.gg/MGMt6M6Yx)

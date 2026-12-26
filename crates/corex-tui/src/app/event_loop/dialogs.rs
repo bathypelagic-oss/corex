@@ -52,7 +52,11 @@ pub(super) fn sudo_key(app: &mut App, key: KeyEvent, event_tx: &EventTx) -> Flow
             app.sudo_dialog.password_input.push(c);
         }
         KeyCode::Enter => {
-            let pwd = app.sudo_dialog.password_input.trim().to_string();
+            let pwd = app
+                .sudo_dialog
+                .password_input
+                .trim_matches(['\r', '\n'])
+                .to_string();
             if pwd.is_empty() {
                 app.sudo_dialog.error_msg = Some("Password cannot be empty.".to_string());
             } else {

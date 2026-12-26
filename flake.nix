@@ -40,7 +40,7 @@
 
           meta = with pkgs.lib; {
             description = "High-performance autonomous terminal agent for DeepSeek API & local LLMs";
-            homepage = "https://github.com/sluisr/corex";
+            homepage = "https://github.com/bathypelagic-oss/corex";
             license = licenses.agpl3Only;
             mainProgram = "cx";
           };

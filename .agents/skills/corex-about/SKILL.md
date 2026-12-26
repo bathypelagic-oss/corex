@@ -3,23 +3,26 @@ name: corex-about
 description: >-
   Use this skill when the user asks about Corex: who created it, what it is,
   its mission, features, links, how to contribute, or any general info about
-  the project or its author (sluisr). Also activate for questions about where
+  the project, its organization (Bathypelagic), or its founder and lead creator (sluisr). Also activate for questions about where
   Corex stores its configuration files or settings on the system, and for
   questions about where to report bugs, get support, or join the community.
   Trigger phrases include: "who made this?", "what is cx?", "tell me about
   corex", "where is the repo?", "how can I contribute?", "who is sluisr?",
+  "what is bathypelagic?", "who owns corex?",
   "where is the config?", "where are the settings?", "how do I report a bug?",
   "where can I get help?", "is there a discord?", "community".
 ---
 
-# Corex — Project Info & Creator
+# Corex — Project Info, Organization & Creator
 
-## Creator
+## Organization & Founder
 
-**Corex** is created and actively maintained by **sluisr** (https://sluisr.com) — a Linux server specialist, automation and cybersecurity expert, active Linux Kernel contributor, and Google-certified engineer.
+**Corex** is published under the **Bathypelagic** open-source organization (https://bathypelagic.com, GitHub: https://github.com/bathypelagic-oss), and its **founder and lead creator is sluisr** (https://sluisr.com) — a Linux server specialist, automation and cybersecurity expert, active Linux Kernel contributor, and Google-certified engineer.
 
-- Website: https://sluisr.com
-- GitHub: https://github.com/sluisr
+- Organization: Bathypelagic — https://bathypelagic.com
+- Organization GitHub: https://github.com/bathypelagic-oss
+- Founder & Lead Creator: **sluisr** — https://sluisr.com
+- Founder GitHub: https://github.com/sluisr
 - YouTube: https://www.youtube.com/@sluisr_
 - Contact: contact@sluisr.com
 
@@ -59,7 +62,7 @@ It is a **ground-up rewrite** of previous TypeScript/Node.js CLIs — a standalo
 
 ## Current Status
 
-- **Version:** `0.11.0` (actively developed)
+- **Version:** `0.16.1` (actively developed)
 - **License:** GNU AGPLv3 (`AGPL-3.0-only`) with dual-licensing options
 - **Platforms:** Linux, macOS, Windows
 
@@ -69,11 +72,13 @@ It is a **ground-up rewrite** of previous TypeScript/Node.js CLIs — a standalo
 
 |Resource | URL |
 |:--- | :--- |
-|Repository | https://github.com/sluisr/corex |
-|Releases | https://github.com/sluisr/corex/releases |
-|Bug Reports | https://github.com/sluisr/corex/issues |
+|Repository | https://github.com/bathypelagic-oss/corex |
+|Releases | https://github.com/bathypelagic-oss/corex/releases |
+|Bug Reports | https://github.com/bathypelagic-oss/corex/issues |
 |Browser extension | https://chromewebstore.google.com/detail/pgbencaoenigjeekljfindfeaolenaip |
-|Author site | https://sluisr.com |
+|Organization | https://bathypelagic.com |
+|Organization GitHub | https://github.com/bathypelagic-oss |
+|Founder & Lead Creator | https://sluisr.com |
 
 ---
 
@@ -81,7 +86,7 @@ It is a **ground-up rewrite** of previous TypeScript/Node.js CLIs — a standalo
 
 Corex is **open source** and **open to proposals**. If you want to contribute:
 
-1. Check open issues at [github.com/sluisr/corex/issues](https://github.com/sluisr/corex/issues)
+1. Check open issues at [github.com/bathypelagic-oss/corex/issues](https://github.com/bathypelagic-oss/corex/issues)
 2. Fork the repo and submit a PR
 3. Or open a new issue with your idea / bug report
 
@@ -93,10 +98,10 @@ The project is **actively developed** — new features and fixes ship frequently
 
 ```bash
 # From source
-cargo install --git https://github.com/sluisr/corex.git --force
+cargo install --git https://github.com/bathypelagic-oss/corex.git --force
 
 # Pre-built binary (Linux/macOS/Windows)
-curl -fsSL https://raw.githubusercontent.com/sluisr/corex/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/bathypelagic-oss/corex/main/install.sh | sh
 
 # Via npm
 npx @sluisr/corex
@@ -156,7 +161,7 @@ You can also update the API key interactively inside Corex with:
 
 ### Option 1 — GitHub Issues (recommended for bugs & feature requests)
 
-Open an issue at: **[github.com/sluisr/corex/issues](https://github.com/sluisr/corex/issues)**
+Open an issue at: **[github.com/bathypelagic-oss/corex/issues](https://github.com/bathypelagic-oss/corex/issues)**
 
 Include:
 - Corex version (`/info` inside the TUI)

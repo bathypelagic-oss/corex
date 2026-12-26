@@ -97,8 +97,8 @@ pub fn render_about_card(
         link_row("Official Website", "https://corex.sluisr.com"),
         link_row("Discord Community", "https://discord.gg/MGMt6M6Yx"),
         link_row("Changelog & Releases", "https://corex.sluisr.com/changelog"),
-        link_row("Report Issues & Bugs", "https://github.com/sluisr/corex/issues"),
-        link_row("GitHub Repository", "https://github.com/sluisr/corex"),
+        link_row("Report Issues & Bugs", "https://github.com/bathypelagic-oss/corex/issues"),
+        link_row("GitHub Repository", "https://github.com/bathypelagic-oss/corex"),
         empty_row(),
         section_line,
         empty_row(),
@@ -1871,10 +1871,11 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         chat_chunk.width as usize,
         &app.theme,
     );
-    let location = Line::from(vec![
-        Span::raw(" ".repeat(crate::ascii::BANNER_TEXT_COLUMN)),
-        Span::styled(app.shorten_path(), Style::default().fg(app.theme.muted)),
-    ]);
+    let mut loc_spans = vec![Span::raw("  ")];
+    loc_spans.extend(crate::ascii::medusa_rows_at(crate::ascii::medusa_frame())[2].clone());
+    loc_spans.push(Span::raw("  "));
+    loc_spans.push(Span::styled(app.shorten_path(), Style::default().fg(app.theme.muted)));
+    let location = Line::from(loc_spans);
     let after_logo = header_lines.len().saturating_sub(1 + usize::from(update_notice.is_some()));
     header_lines.insert(after_logo, location);
 

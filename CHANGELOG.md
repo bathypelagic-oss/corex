@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.16.1] - 2026-12-26
+
+### Changed
+- **Repository migrated to [`bathypelagic-oss/corex`](https://github.com/bathypelagic-oss/corex)**: updated the self-updater (`crates/corex-core/src/update.rs`, including `is_trusted_release_url`), `install.sh`, `npm/scripts/install.js`, `Cargo.toml`, `flake.nix`, `npm/package.json`, `.github/workflows/release.yml`, TUI links/messages, READMEs, and bundled skills to point to `bathypelagic-oss/corex`.
+  - **Important upgrade note for users on `<= 0.16.0`:** Because the previous repository owner changed, `cx update` on `v0.16.0` and older versions may fail with `Untrusted release download URL` (and the web-redirect fallback stops at the `301` redirect). If your automatic update fails, update manually once:
+    - `curl -fsSL https://raw.githubusercontent.com/bathypelagic-oss/corex/main/install.sh | bash`
+    - or `npm install -g @sluisr/corex`
+    - or `cargo install corex-cli --locked`
+  - Starting from **`v0.16.1`**, automatic in-place updates (`cx update`) work normally again from `bathypelagic-oss/corex`.
+- **Bathypelagic Pixel Medusa banner**: replaced the TUI startup chevron emblem with the animated Bathypelagic Pixel Medusa (`8×6` truecolor half-blocks in `crates/corex-tui/src/ascii.rs`, subtle 4-frame tentacle sway at `450 ms`) and updated the header org label to `bathypelagic`.
+
+### Fixed
+- **Prevented repeated `sudo` PAM failures and credential leaks on bad passwords**:
+  - `askpass` (`crates/corex-tools/src/shell.rs`) tracks `.ppid.$PPID` so a rejected attempt stops immediately on the same parent PID, writes `.auth_failed`, revokes remaining `.askpass_cred.*` tickets in compound commands, and clears the cached password (`set_sudo_password(None)`).
+  - Multiple `sudo` calls in the same batch (`crates/corex-tui/src/app/event_loop/tools.rs`) now execute sequentially via `call_requires_sudo`; if an earlier `sudo` call fails authentication, subsequent ones are skipped instead of hammering PAM.
+  - Added unified `is_sudo_auth_failure` (shared with `stream.rs`), covering English, localized Spanish (`intento de contraseña incorrecto`, `vuelva a intentarlo`, `error de autenticación pam`), and askpass failure messages.
+- **`sudo` password dialog now shows the full compound command**: `first_sudo_command` preserves the complete command string instead of truncating to the first segment so chained commands (`;` / `&&`) are never hidden before prompting.
+- **Preserved leading/trailing spaces in `sudo` passwords**: `sudo_dialog` (`dialogs.rs`) and `handle_paste` (`mod.rs`) now use `.trim_matches(['\r', '\n'])` instead of `.trim()` so passwords with outer whitespace are not corrupted.
+- Added regression tests covering askpass same-PID retry revocation, full compound `sudo` command display, and localized auth-failure detection.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added

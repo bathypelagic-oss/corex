@@ -655,7 +655,7 @@ impl App {
                         }
                         Err(e) => {
                             self.session.add_message(Message::system(format!(
-                                "✕ In-place update: {}\n\nManual update alternatives:\n• cx update (or cx update --beta)\n• curl -fsSL https://raw.githubusercontent.com/sluisr/corex/main/install.sh | bash\n• npm install -g @sluisr/corex\n• cargo install --git https://github.com/sluisr/corex.git --force",
+                                "✕ In-place update: {}\n\nManual update alternatives:\n• cx update (or cx update --beta)\n• curl -fsSL https://raw.githubusercontent.com/bathypelagic-oss/corex/main/install.sh | bash\n• npm install -g @sluisr/corex\n• cargo install --git https://github.com/bathypelagic-oss/corex.git --force",
                                 e
                             )));
                         }
@@ -672,8 +672,8 @@ impl App {
                         • /update beta  (or cx update --beta for pre-releases)\n\n\
                         Manual alternatives:\n\
                         • Via npm:       npm install -g @sluisr/corex\n\
-                        • From source:   cargo install --git https://github.com/sluisr/corex.git --force\n\
-                        • Releases:      https://github.com/sluisr/corex/releases/latest",
+                        • From source:   cargo install --git https://github.com/bathypelagic-oss/corex.git --force\n\
+                        • Releases:      https://github.com/bathypelagic-oss/corex/releases/latest",
                         current, newer
                     )
                 } else {
@@ -684,8 +684,8 @@ impl App {
                         • /update force  (re-download the latest stable release in-place)\n\n\
                         Manual update alternatives:\n\
                         • npm install -g @sluisr/corex\n\
-                        • cargo install --git https://github.com/sluisr/corex.git --force\n\
-                        • https://github.com/sluisr/corex/releases",
+                        • cargo install --git https://github.com/bathypelagic-oss/corex.git --force\n\
+                        • https://github.com/bathypelagic-oss/corex/releases",
                         current
                     )
                 };

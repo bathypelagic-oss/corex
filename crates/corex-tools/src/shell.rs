@@ -217,10 +217,9 @@ pub fn get_or_create_askpass_script() -> PathBuf {
             // POSIX single-quoting: `{:?}` (Rust Debug) is not shell syntax and would let `$` or
             // backticks in the home path expand inside the helper.
             let quoted_cred = format!("'{}'", cred_path.to_string_lossy().replace('\'', "'\\''"));
-            // Claim each one-time ticket atomically via `mv` before reading it so parallel `sudo`
-            // commands inside one invocation cannot race on the same file.
+            // Claim one ticket atomically per invocation; abort on same-PID retry so sudo stops after 1 attempt.
             let script_content = format!(
-                "#!/bin/sh\nif [ -n \"$COREX_ASKPASS_DIR\" ] && [ -d \"$COREX_ASKPASS_DIR\" ]; then\n    for CRED in \"$COREX_ASKPASS_DIR\"/.askpass_cred.*; do\n        case \"$CRED\" in *.taken) continue ;; esac\n        if [ -f \"$CRED\" ]; then\n            CLAIMED=\"$CRED.$$.taken\"\n            if mv \"$CRED\" \"$CLAIMED\" 2>/dev/null; then\n                cat \"$CLAIMED\"\n                rm -f \"$CLAIMED\"\n                exit 0\n            fi\n        fi\n    done\n    exit 1\nfi\nCRED={}\nif [ -f \"$CRED\" ]; then\n    CLAIMED=\"$CRED.$$.taken\"\n    if mv \"$CRED\" \"$CLAIMED\" 2>/dev/null; then\n        cat \"$CLAIMED\"\n        rm -f \"$CLAIMED\"\n        exit 0\n    fi\nfi\nexit 1\n",
+                "#!/bin/sh\nif [ -n \"$COREX_ASKPASS_DIR\" ] && [ -d \"$COREX_ASKPASS_DIR\" ]; then\n    if [ -n \"$PPID\" ]; then\n        SEEN=\"$COREX_ASKPASS_DIR/.ppid.$PPID\"\n        if ! (set -C; : > \"$SEEN\") 2>/dev/null; then\n            : > \"$COREX_ASKPASS_DIR/.auth_failed\" 2>/dev/null\n            rm -f \"$COREX_ASKPASS_DIR\"/.askpass_cred.* 2>/dev/null\n            exit 1\n        fi\n    fi\n    for CRED in \"$COREX_ASKPASS_DIR\"/.askpass_cred.*; do\n        case \"$CRED\" in *.taken) continue ;; esac\n        if [ -f \"$CRED\" ]; then\n            CLAIMED=\"$CRED.$$.taken\"\n            if mv \"$CRED\" \"$CLAIMED\" 2>/dev/null; then\n                cat \"$CLAIMED\"\n                rm -f \"$CLAIMED\"\n                exit 0\n            fi\n        fi\n    done\n    exit 1\nfi\nCRED={}\nif [ -f \"$CRED\" ]; then\n    CLAIMED=\"$CRED.$$.taken\"\n    if mv \"$CRED\" \"$CLAIMED\" 2>/dev/null; then\n        cat \"$CLAIMED\"\n        rm -f \"$CLAIMED\"\n        exit 0\n    fi\nfi\nexit 1\n",
                 quoted_cred
             );
 
@@ -2233,11 +2232,16 @@ impl Tool for ShellTool {
         impl Drop for AskpassGuard {
             fn drop(&mut self) {
                 if let Some(ref dir) = self.0 {
+                    if dir.join(".auth_failed").exists() {
+                        corex_core::client::set_sudo_password(None);
+                    }
                     clean_askpass_invocation(dir);
                 }
             }
         }
         let mut askpass_guard = AskpassGuard(staged_inv_dir.clone());
+        let sudo_auth_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sudo_auth_failed_clone = sudo_auth_failed.clone();
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -2482,6 +2486,12 @@ impl Tool for ShellTool {
                                 m.persist_state();
                             }
                         }
+                        if let Some(ref dir) = staged_inv_dir {
+                            if dir.join(".auth_failed").exists() {
+                                sudo_auth_failed_clone.store(true, std::sync::atomic::Ordering::Release);
+                                corex_core::client::set_sudo_password(None);
+                            }
+                        }
                         if let Some(tx) = done_tx_opt.take() {
                             if let Some(s) = status_val {
                                 let _ = tx.send(s);
@@ -2500,9 +2510,11 @@ impl Tool for ShellTool {
                 }
             }
 
-            // The child has exited: drop this invocation's staged sudo tickets from disk so they
-            // cannot outlive the privileged command that needed them.
             if let Some(ref dir) = staged_inv_dir {
+                if dir.join(".auth_failed").exists() {
+                    sudo_auth_failed_clone.store(true, std::sync::atomic::Ordering::Release);
+                    corex_core::client::set_sudo_password(None);
+                }
                 clean_askpass_invocation(dir);
             }
         });
@@ -2582,6 +2594,15 @@ impl Tool for ShellTool {
             return Ok(ToolOutput::error("Command cancelled by user."));
         };
 
+        let format_failure = |code: i32, body: String| -> ToolOutput {
+            let suffix = if sudo_auth_failed.load(std::sync::atomic::Ordering::Acquire) {
+                "\nsudo: authentication failed (stopped after 1 attempt)"
+            } else {
+                ""
+            };
+            ToolOutput::error(format!("Command exited with status code {}:\n{}{}", code, body, suffix))
+        };
+
         match timeout_res {
             Ok(Ok(status)) => {
                 subagent_abort_guard.0 = None;
@@ -2596,7 +2617,7 @@ impl Tool for ShellTool {
                     Ok(ToolOutput::success(display_output))
                 } else {
                     let code = exit_code_of(Some(&status)).unwrap_or(-1);
-                    Ok(ToolOutput::error(format!("Command exited with status code {}:\n{}", code, display_output)))
+                    Ok(format_failure(code, display_output))
                 }
             }
             Ok(Err(_)) => {
@@ -2606,7 +2627,7 @@ impl Tool for ShellTool {
                 if code == 0 {
                     Ok(ToolOutput::success(output))
                 } else {
-                    Ok(ToolOutput::error(format!("Command exited with status code {}:\n{}", code, output)))
+                    Ok(format_failure(code, output))
                 }
             }
             Err(_) => {
@@ -2625,10 +2646,7 @@ impl Tool for ShellTool {
                     return if code == 0 {
                         Ok(ToolOutput::success(display_output))
                     } else {
-                        Ok(ToolOutput::error(format!(
-                            "Command exited with status code {}:\n{}",
-                            code, display_output
-                        )))
+                        Ok(format_failure(code, display_output))
                     };
                 }
                 if in_subagent {
@@ -3547,14 +3565,18 @@ mod tests {
         let inv_b = stage_askpass_invocation("pw-beta").expect("stage B");
 
         for _ in 0..3 {
-            let out_a = std::process::Command::new(&script_path)
+            let out_a = std::process::Command::new("/bin/sh")
+                .args(["-c", r#""$1"; rc=$?; exit $rc"#, "_"])
+                .arg(&script_path)
                 .env("COREX_ASKPASS_DIR", &inv_a)
                 .output()
                 .unwrap();
             assert!(out_a.status.success());
             assert_eq!(String::from_utf8_lossy(&out_a.stdout), "pw-alpha");
         }
-        let out_b = std::process::Command::new(&script_path)
+        let out_b = std::process::Command::new("/bin/sh")
+            .args(["-c", r#""$1"; rc=$?; exit $rc"#, "_"])
+            .arg(&script_path)
             .env("COREX_ASKPASS_DIR", &inv_b)
             .output()
             .unwrap();
@@ -3564,6 +3586,41 @@ mod tests {
         clean_askpass_invocation(&inv_a);
         clean_askpass_invocation(&inv_b);
         assert!(!inv_a.exists() && !inv_b.exists());
+    }
+
+    #[test]
+    fn askpass_stops_same_pid_retry_and_revokes_tickets() {
+        let script_path = get_or_create_askpass_script();
+        let inv = stage_askpass_invocation("wrong-pw").expect("stage");
+
+        let first = std::process::Command::new(&script_path)
+            .env("COREX_ASKPASS_DIR", &inv)
+            .output()
+            .unwrap();
+        assert!(first.status.success());
+        assert_eq!(String::from_utf8_lossy(&first.stdout), "wrong-pw");
+
+        // Same parent PID simulates sudo retrying after PAM rejection.
+        let retry = std::process::Command::new(&script_path)
+            .env("COREX_ASKPASS_DIR", &inv)
+            .output()
+            .unwrap();
+        assert!(!retry.status.success());
+        assert!(retry.stdout.is_empty());
+        assert!(inv.join(".auth_failed").exists());
+
+        // Subsequent sudo in a compound command must find no remaining tickets.
+        let next = std::process::Command::new("/bin/sh")
+            .args(["-c", r#""$1"; rc=$?; exit $rc"#, "_"])
+            .arg(&script_path)
+            .env("COREX_ASKPASS_DIR", &inv)
+            .output()
+            .unwrap();
+        assert!(!next.status.success());
+        assert!(next.stdout.is_empty());
+
+        clean_askpass_invocation(&inv);
+        assert!(!inv.exists());
     }
 }
 

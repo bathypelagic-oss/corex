@@ -355,7 +355,7 @@ pub async fn check_for_update_online(current_version: &str) -> Option<String> {
     }
 
     let mut req = client
-        .get("https://api.github.com/repos/sluisr/corex/releases/latest")
+        .get("https://api.github.com/repos/bathypelagic-oss/corex/releases/latest")
         .timeout(Duration::from_secs(3))
         .header(reqwest::header::USER_AGENT, &ua);
     if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
@@ -380,7 +380,7 @@ pub async fn check_for_update_online(current_version: &str) -> Option<String> {
 
     let no_redir_client = shared_no_redir_client()?;
     if let Ok(resp) = no_redir_client
-        .get("https://github.com/sluisr/corex/releases/latest")
+        .get("https://github.com/bathypelagic-oss/corex/releases/latest")
         .timeout(Duration::from_secs(3))
         .header(reqwest::header::USER_AGENT, &ua)
         .send()
@@ -441,7 +441,7 @@ pub async fn fetch_latest_release_info_with_channel(
     let ua = format!("corex/{}", current_version);
 
     let mut api_req = client
-        .get("https://api.github.com/repos/sluisr/corex/releases/latest")
+        .get("https://api.github.com/repos/bathypelagic-oss/corex/releases/latest")
         .timeout(Duration::from_secs(10))
         .header(reqwest::header::USER_AGENT, &ua);
     if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
@@ -480,7 +480,7 @@ pub async fn fetch_latest_release_info_with_channel(
 
     if include_beta {
         let mut list_req = client
-            .get("https://api.github.com/repos/sluisr/corex/releases?per_page=15")
+            .get("https://api.github.com/repos/bathypelagic-oss/corex/releases?per_page=15")
             .timeout(Duration::from_secs(10))
             .header(reqwest::header::USER_AGENT, &ua);
         if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
@@ -556,7 +556,7 @@ async fn fetch_release_from_cdn(client: &reqwest::Client, ua: &str) -> Option<Re
 async fn fetch_release_from_web_redirect(current_version: &str) -> Option<ReleaseInfo> {
     let client = shared_no_redir_client()?;
     let resp = client
-        .get("https://github.com/sluisr/corex/releases/latest")
+        .get("https://github.com/bathypelagic-oss/corex/releases/latest")
         .timeout(Duration::from_secs(10))
         .header(reqwest::header::USER_AGENT, format!("corex/{}", current_version))
         .send()
@@ -602,8 +602,8 @@ pub fn is_trusted_release_url(url: &str) -> bool {
     };
     let path = parsed.path();
     match host.to_ascii_lowercase().as_str() {
-        "github.com" => path.starts_with("/sluisr/corex/releases/"),
-        "api.github.com" => path.starts_with("/repos/sluisr/corex/releases/"),
+        "github.com" => path.starts_with("/bathypelagic-oss/corex/releases/"),
+        "api.github.com" => path.starts_with("/repos/bathypelagic-oss/corex/releases/"),
         "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
         _ => false,
     }
@@ -813,7 +813,7 @@ where
         asset.browser_download_url.clone()
     } else {
         format!(
-            "https://github.com/sluisr/corex/releases/download/{}/{}",
+            "https://github.com/bathypelagic-oss/corex/releases/download/{}/{}",
             release.tag_name, asset_name
         )
     };
@@ -1098,10 +1098,10 @@ mod tests {
 
     #[test]
     fn only_corex_release_urls_are_trusted() {
-        assert!(is_trusted_release_url("https://github.com/sluisr/corex/releases/download/v0.9.0/corex.tar.gz"));
+        assert!(is_trusted_release_url("https://github.com/bathypelagic-oss/corex/releases/download/v0.9.0/corex.tar.gz"));
         assert!(is_trusted_release_url("https://objects.githubusercontent.com/github-production-release-asset/123"));
         assert!(!is_trusted_release_url("https://corex.sluisr.com/releases/corex.tar.gz"));
-        assert!(!is_trusted_release_url("http://github.com/sluisr/corex/releases/download/v0.9.0/corex.tar.gz"));
+        assert!(!is_trusted_release_url("http://github.com/bathypelagic-oss/corex/releases/download/v0.9.0/corex.tar.gz"));
         assert!(!is_trusted_release_url("https://evil.example.com/corex.tar.gz"));
         assert!(!is_trusted_release_url("https://github.com/attacker/corex/releases/download/v9/corex.tar.gz"));
         assert!(!is_trusted_release_url("https://raw.githubusercontent.com/attacker/x/main/corex.tar.gz"));

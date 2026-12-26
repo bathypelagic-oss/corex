@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 
-REPO="sluisr/corex"
+REPO="bathypelagic-oss/corex"
 BETA="${COREX_BETA:-0}"
 REQUESTED_VERSION="${COREX_VERSION:-}"
 
@@ -323,7 +323,7 @@ printf "%b🚀 Quick Start:%b\n" "$BOLD" "$RESET"
 printf "   %bcx%b                  Launch Corex in the current project\n" "$CYAN" "$RESET"
 printf "   %bcx --help%b           View options, subagents, and CLI flags\n\n" "$CYAN" "$RESET"
 printf "%b🌟 Links & Community:%b\n" "$BOLD" "$RESET"
-printf "   %b⭐ GitHub:%b   https://github.com/sluisr/corex %b(Leave a star if you find it useful!)%b\n" "$YELLOW" "$RESET" "$DIM" "$RESET"
+printf "   %b⭐ GitHub:%b   https://github.com/bathypelagic-oss/corex %b(Leave a star if you find it useful!)%b\n" "$YELLOW" "$RESET" "$DIM" "$RESET"
 printf "   %b💬 Discord:%b  https://discord.gg/MGMt6M6Yx %b(Join the community)%b\n" "$BLUE" "$RESET" "$DIM" "$RESET"
 printf "   %b🌍 Website:%b  https://corex.sluisr.com\n" "$CYAN" "$RESET"
 printf "   %b👤 Author:%b   https://sluisr.com\n\n" "$DIM" "$RESET"

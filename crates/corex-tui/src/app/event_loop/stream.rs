@@ -3,7 +3,7 @@
 use corex_core::client::{set_sudo_password, StreamEvent};
 use corex_core::types::{Message, ToolCall};
 
-use super::tools::{first_sudo_command, needs_approval, pending_batch, run_tools_in_parallel, split_by_approval, tool_context};
+use super::tools::{first_sudo_command, is_sudo_auth_failure, needs_approval, pending_batch, run_tools_in_parallel, split_by_approval, tool_context};
 use super::EventTx;
 use crate::app::state::App;
 use crate::user_dialog::parse_questions;
@@ -213,13 +213,7 @@ async fn on_tool_done(app: &mut App, call_id: String, output: String, event_tx: 
     }
     let turn = app.session.user_turns().len().max(1);
     app.session.file_edits.extend(corex_core::file_history::drain(turn));
-    // Clear the cached sudo password only when sudo/PAM actually rejected the password
-    // ("Sorry, try again", "incorrect password attempt", "PAM authentication"), never on
-    // "sudo: a password is required" (which indicates `-n` or an unstaged subshell, not a bad password).
-    if output.contains("incorrect password attempt")
-        || output.contains("Sorry, try again")
-        || output.contains("sudo: PAM authentication")
-    {
+    if is_sudo_auth_failure(&output) {
         set_sudo_password(None);
     }
     let called_call = app.session.messages.iter().rev()

@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const VERSION = 'v0.15.0';
-const REPO = 'sluisr/corex';
+const REPO = 'bathypelagic-oss/corex';
 
 const PLATFORM_MAP = {
   linux: {
@@ -279,7 +279,7 @@ async function install() {
   console.log('   cx                  Launch Corex in the current project');
   console.log('   cx --help           View options, subagents, and CLI flags\n');
   console.log('🌟 Links & Community:');
-  console.log('   ⭐ GitHub:   https://github.com/sluisr/corex (Star the repo!)');
+  console.log('   ⭐ GitHub:   https://github.com/bathypelagic-oss/corex (Star the repo!)');
   console.log('   💬 Discord:  https://discord.gg/MGMt6M6Yx (Join the community)');
   console.log('   🌍 Website:  https://corex.sluisr.com\n');
 }

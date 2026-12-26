@@ -102,6 +102,7 @@ pub fn shorten_model_for_mobile(model: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn pack_segments(emblem: Span<'static>, segments: Vec<Vec<Span<'static>>>, sep: Color, width: usize) -> Vec<Line<'static>> {
     let seg_width = |seg: &[Span<'static>]| seg.iter().map(|s| s.width()).sum::<usize>();
     let mut lines = Vec::new();
@@ -128,9 +129,106 @@ fn pack_segments(emblem: Span<'static>, segments: Vec<Vec<Span<'static>>>, sep: 
     lines
 }
 
-pub const BANNER_TEXT_COLUMN: usize = 6;
+pub const BANNER_TEXT_COLUMN: usize = 12;
 
 pub const BANNER_MUTED: Color = Color::Rgb(120, 130, 142);
+
+/// Returns the current animation frame index (calm ~450ms step, zero allocations).
+pub fn medusa_frame() -> usize {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    ((ms / 450) % 4) as usize
+}
+
+/// Canonical Bathypelagic Pixel Medusa rendered with Unicode half-blocks (`▀`, `▄`, `█`).
+/// Returns 3 terminal rows (8×6 pixels) so it aligns cleanly beside the 3 header lines.
+pub fn medusa_rows() -> [Vec<Span<'static>>; 3] {
+    medusa_rows_at(0)
+}
+
+/// Same canonical Pixel Medusa at animation frame `frame` (0..4):
+/// subtle tentacle tip sway and gentle core glow pulse.
+pub fn medusa_rows_at(frame: usize) -> [Vec<Span<'static>>; 3] {
+    const FRAMES: [[&str; 6]; 4] = [
+        // Frame 0: neutral rest
+        [
+            "..MMMM..",
+            ".MBWWBM.",
+            "MBWWWWBM",
+            "MMBBBBMM",
+            "D.MB.M.D",
+            ".D.M..D.",
+        ],
+        // Frame 1: slight rightward tentacle drift + bright core
+        [
+            "..MMMM..",
+            ".MBWWBM.",
+            "MBWWWWBM",
+            "MMBWWBMM",
+            ".D.MB.MD",
+            "..D.M.D.",
+        ],
+        // Frame 2: bell pulse relaxed
+        [
+            "..MMMM..",
+            ".MBWWBM.",
+            "MBWWWWBM",
+            "MMBBBBMM",
+            "D.M.BM.D",
+            ".D..M.D.",
+        ],
+        // Frame 3: slight leftward tentacle drift
+        [
+            "..MMMM..",
+            ".MBWWBM.",
+            "MBWWWWBM",
+            "MMBBBBMM",
+            "DM.BM.D.",
+            "D..M..D.",
+        ],
+    ];
+    let grid = FRAMES[frame % FRAMES.len()];
+
+    let color_of = |ch: u8| -> Option<Color> {
+        match ch {
+            b'W' => Some(Color::Rgb(238, 245, 246)), // #eef5f6
+            b'B' => Some(Color::Rgb(134, 207, 214)), // #86cfd6
+            b'M' => Some(Color::Rgb(58, 139, 158)),  // #3a8b9e
+            b'D' => Some(Color::Rgb(23, 73, 89)),    // #174959
+            _ => None,
+        }
+    };
+
+    let build_row = |top_idx: usize, bot_idx: usize| -> Vec<Span<'static>> {
+        let top = grid[top_idx].as_bytes();
+        let bot = grid[bot_idx].as_bytes();
+        let mut spans = Vec::with_capacity(top.len());
+        for i in 0..top.len() {
+            match (color_of(top[i]), color_of(bot[i])) {
+                (Some(t), Some(b)) if t == b => {
+                    spans.push(Span::styled("█", Style::default().fg(t)));
+                }
+                (Some(t), Some(b)) => {
+                    spans.push(Span::styled("▀", Style::default().fg(t).bg(b)));
+                }
+                (Some(t), None) => {
+                    spans.push(Span::styled("▀", Style::default().fg(t)));
+                }
+                (None, Some(b)) => {
+                    spans.push(Span::styled("▄", Style::default().fg(b)));
+                }
+                (None, None) => {
+                    spans.push(Span::raw(" "));
+                }
+            }
+        }
+        spans
+    };
+
+    [build_row(0, 1), build_row(2, 3), build_row(4, 5)]
+}
 
 pub fn render_gradient_logo(
     version: &str,
@@ -185,18 +283,22 @@ pub fn render_gradient_logo_themed(
     let chevron = chevron_style_for(theme);
     let (emblem_top, emblem_bottom) = emblem();
 
+    let medusa = medusa_rows_at(medusa_frame());
     let muted = Style::default().fg(muted_gray);
     let local_tag = || Span::styled(engine_mode, Style::default().fg(theme.success));
     let title = vec![
         Span::styled("Corex", Style::default().fg(Color::Reset).add_modifier(Modifier::BOLD)),
         Span::styled(format!(" v{}", version), muted),
     ];
-    lines.extend(pack_segments(
-        Span::styled(emblem_top, chevron),
-        vec![title, vec![Span::styled("sluisr", muted)]],
-        sep_gray,
-        max_width,
-    ));
+    let _ = chevron;
+    let _ = (emblem_top, emblem_bottom);
+    let mut row0_prefix = vec![Span::raw("  ")];
+    row0_prefix.extend(medusa[0].clone());
+    row0_prefix.push(Span::raw("  "));
+    row0_prefix.extend(title);
+    row0_prefix.push(Span::styled(" · ", Style::default().fg(sep_gray)));
+    row0_prefix.push(Span::styled("bathypelagic", muted));
+    lines.push(Line::from(row0_prefix));
 
     let shown_model = if is_compact { shorten_model_for_mobile(model) } else { model.to_string() };
     let mut model_seg = vec![Span::styled(shown_model, Style::default().fg(cyan))];
@@ -207,7 +309,36 @@ pub fn render_gradient_logo_themed(
     if !authenticated && !local_mode {
         segments.push(vec![Span::styled(if is_compact { "/key" } else { "/key to connect" }, muted)]);
     }
-    lines.extend(pack_segments(Span::styled(emblem_bottom, chevron), segments, sep_gray, max_width));
+    let mut row1_prefix = vec![Span::raw("  ")];
+    row1_prefix.extend(medusa[1].clone());
+    row1_prefix.push(Span::raw("  "));
+    let mut first_seg = true;
+    let mut used = BANNER_TEXT_COLUMN;
+    let mut overflow_lines: Vec<Line<'static>> = Vec::new();
+    for seg in segments {
+        let w: usize = seg.iter().map(|s| s.width()).sum();
+        if !first_seg && used + 3 + w > max_width {
+            overflow_lines.push(Line::from(std::mem::replace(
+                &mut row1_prefix,
+                vec![Span::raw(" ".repeat(BANNER_TEXT_COLUMN))],
+            )));
+            used = BANNER_TEXT_COLUMN;
+            first_seg = true;
+        }
+        if !first_seg {
+            row1_prefix.push(Span::styled(" · ", Style::default().fg(sep_gray)));
+            used += 3;
+        }
+        used += w;
+        row1_prefix.extend(seg);
+        first_seg = false;
+    }
+    if overflow_lines.is_empty() {
+        lines.push(Line::from(row1_prefix));
+    } else {
+        lines.extend(overflow_lines);
+        lines.push(Line::from(row1_prefix));
+    }
 
     // Optional: Update notice
     if let Some(newer) = update_notice {
@@ -250,12 +381,11 @@ mod tests {
         assert!(!full_text.contains('✦'));
         assert!(full_text.contains("Corex"));
         assert!(full_text.contains("v0.2.0"));
+        assert!(full_text.contains("bathypelagic"));
         assert!(full_text.contains("deepseek-flash"));
         assert!(full_text.contains("/help"));
         assert!(full_text.contains("/model"));
-        let (top, bottom) = emblem();
-        assert!(full_text.contains(top));
-        assert!(full_text.contains(bottom));
+        assert!(full_text.contains('▀') || full_text.contains('█'));
     }
 
     #[test]

@@ -2,8 +2,8 @@
 
 > High-performance autonomous terminal agent for software engineering & server infrastructure automation (DeepSeek, Gemini, Claude, OpenAI & Local LLMs), written in native Rust.
 
-[![Release](https://img.shields.io/github/v/release/sluisr/corex?style=flat-square&color=2563eb&label=release)](https://github.com/sluisr/corex/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/sluisr/corex/ci.yml?style=flat-square&label=ci)](https://github.com/sluisr/corex/actions)
+[![Release](https://img.shields.io/github/v/release/bathypelagic-oss/corex?style=flat-square&color=2563eb&label=release)](https://github.com/bathypelagic-oss/corex/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/bathypelagic-oss/corex/ci.yml?style=flat-square&label=ci)](https://github.com/bathypelagic-oss/corex/actions)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/MGMt6M6Yx)
 [![Rust](https://img.shields.io/badge/rust-2021-f97316?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
@@ -36,7 +36,7 @@
 Unlike traditional terminal assistants built on Node.js or Python runtimes, Corex is engineered from the ground up in pure Rust. It starts in about 1.7 ms (`cx --version`), draws its first frame in about 11.6 ms, lists hundreds of saved sessions in ~7.7 ms, ships as one native binary per platform, and idles at about 17.5 MB of resident memory (see [Performance & Resource Footprint](#performance--resource-footprint) for the measurements).
 
 > [!NOTE]
-> **Release Status:** Active Development (`v0.16.0`). Corex is moving quickly towards `v1.0` stabilization. APIs, internal interfaces, and CLI flags are continuously refined. Community feedback and contributions are welcome!
+> **Release Status:** Active Development (`v0.16.1`). Corex is moving quickly towards `v1.0` stabilization. APIs, internal interfaces, and CLI flags are continuously refined. Community feedback and contributions are welcome!
 
 ---
 
@@ -159,10 +159,10 @@ Everything below is optional and only needed for the feature you want to use:
 Install via the official installation script:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sluisr/corex/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/bathypelagic-oss/corex/main/install.sh | sh
 ```
 
-Or download binaries manually from the [GitHub Releases](https://github.com/sluisr/corex/releases) page for:
+Or download binaries manually from the [GitHub Releases](https://github.com/bathypelagic-oss/corex/releases) page for:
 - Linux x86_64 (`x86_64-unknown-linux-gnu`)
 - Linux ARM64 (`aarch64-unknown-linux-gnu`)
 - macOS Apple Silicon (`aarch64-apple-darwin`)
@@ -198,13 +198,13 @@ cargo install corex-cli
 Run directly without installing any local toolchains:
 
 ```bash
-nix run github:sluisr/corex
+nix run github:bathypelagic-oss/corex
 ```
 
 Or enter a temporary shell with `cx`:
 
 ```bash
-nix shell github:sluisr/corex
+nix shell github:bathypelagic-oss/corex
 ```
 
 ### Method 5: Via npm / npx
@@ -220,7 +220,7 @@ npm install -g @sluisr/corex
 ### Method 6: Build from Source
 
 ```bash
-git clone https://github.com/sluisr/corex.git
+git clone https://github.com/bathypelagic-oss/corex.git
 cd corex
 cargo build --release
 sudo cp target/release/cx /usr/local/bin/
@@ -531,5 +531,5 @@ Earlier versions saved `"compact_threshold_tokens": 95000` to `settings.json`; t
 - **Author:** [sluisr](https://sluisr.com/) (`contact@sluisr.com`)
 - **Website:** [https://corex.sluisr.com](https://corex.sluisr.com)
 - **Discord:** [Join Corex Discord](https://discord.gg/MGMt6M6Yx)
-- **Repository:** [https://github.com/sluisr/corex](https://github.com/sluisr/corex)
+- **Repository:** [https://github.com/bathypelagic-oss/corex](https://github.com/bathypelagic-oss/corex)
 - **Dual Licensing:** If your organization requires embedding Corex within proprietary closed-source infrastructure or commercial SaaS without AGPL-3.0 copyleft obligations, custom commercial licenses and enterprise support agreements are available upon request. Contact `contact@sluisr.com`.

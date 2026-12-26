@@ -6,7 +6,7 @@ use corex_core::client::{get_sudo_password, StreamEvent};
 use corex_core::types::{Message, ToolCall};
 use corex_tools::policy::{self, Verdict};
 use corex_tools::types::ToolContext;
-use corex_tools::{command_requires_sudo, extract_first_sudo_command};
+use corex_tools::command_requires_sudo;
 
 use super::EventTx;
 use crate::app::formatting::format_tool_call_summary;
@@ -75,7 +75,36 @@ pub(super) fn tool_context(app: &App) -> ToolContext {
     }
 }
 
-/// The first shell command in `calls` that needs sudo, in the form the password dialog shows.
+fn call_requires_sudo(call: &ToolCall) -> bool {
+    if policy::canonical_tool_name(&call.function.name) != "run_shell_command" {
+        return false;
+    }
+    let Ok(args_json) = corex_core::parse_lenient_json(&call.function.arguments) else {
+        return false;
+    };
+    args_json
+        .get("command")
+        .or_else(|| args_json.get("cmd"))
+        .or_else(|| args_json.get("CommandLine"))
+        .and_then(|c| c.as_str())
+        .is_some_and(command_requires_sudo)
+}
+
+pub(super) fn is_sudo_auth_failure(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("incorrect password attempt")
+        || lower.contains("sorry, try again")
+        || lower.contains("sudo: pam authentication")
+        || lower.contains("sudo: authentication failed")
+        || lower.contains("sudo: authentication failure")
+        || lower.contains("intento de contraseña incorrecto")
+        || lower.contains("intentos de contraseña incorrectos")
+        || lower.contains("vuelva a intentarlo")
+        || lower.contains("error de autenticación pam")
+}
+
+/// The first shell command in `calls` that needs sudo, in full so the password dialog never hides
+/// trailing or chained commands.
 pub(super) fn first_sudo_command(calls: &[ToolCall]) -> Option<String> {
     calls.iter().find_map(|c| {
         if policy::canonical_tool_name(&c.function.name) != "run_shell_command" {
@@ -87,7 +116,7 @@ pub(super) fn first_sudo_command(calls: &[ToolCall]) -> Option<String> {
             .or_else(|| args_json.get("cmd"))
             .or_else(|| args_json.get("CommandLine"))?
             .as_str()?;
-        command_requires_sudo(cmd).then(|| extract_first_sudo_command(cmd).unwrap_or_else(|| cmd.to_string()))
+        command_requires_sudo(cmd).then(|| cmd.trim().to_string())
     })
 }
 
@@ -163,8 +192,14 @@ pub(super) fn run_tools_in_parallel(app: &mut App, calls: Vec<ToolCall>, context
             })).await;
         }
 
+        let (mut sudo_calls, mut parallel_calls): (Vec<_>, Vec<_>) =
+            calls.into_iter().partition(call_requires_sudo);
+        if sudo_calls.len() <= 1 {
+            parallel_calls.append(&mut sudo_calls);
+        }
+
         let mut handles = Vec::new();
-        for call in calls {
+        for call in parallel_calls {
             let reg = registry.clone();
             let ctx = context.clone();
             let tx_call = tx.clone();
@@ -173,6 +208,34 @@ pub(super) fn run_tools_in_parallel(app: &mut App, calls: Vec<ToolCall>, context
                 corex_tools::shell::TOOL_CANCEL_TOKEN
                     .scope(token.clone(), run_one_tool(&reg, call, &ctx, gen, &tx_call, &token))
                     .await;
+            }));
+        }
+        if !sudo_calls.is_empty() {
+            let reg = registry.clone();
+            let ctx = context.clone();
+            let tx_call = tx.clone();
+            let token = cancel_token.clone();
+            handles.push(tokio::spawn(async move {
+                let mut auth_failed = false;
+                for call in sudo_calls {
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    if auth_failed {
+                        let _ = tx_call.send((gen, StreamEvent::ToolExecutionDone {
+                            call_id: call.id,
+                            output: "Error: skipped after sudo authentication failed on an earlier command."
+                                .to_string(),
+                        })).await;
+                        continue;
+                    }
+                    let output = corex_tools::shell::TOOL_CANCEL_TOKEN
+                        .scope(token.clone(), run_one_tool(&reg, call, &ctx, gen, &tx_call, &token))
+                        .await;
+                    if output.as_deref().is_some_and(is_sudo_auth_failure) {
+                        auth_failed = true;
+                    }
+                }
             }));
         }
         for h in handles {
@@ -223,9 +286,9 @@ async fn run_one_tool(
     gen: u64,
     tx: &EventTx,
     cancel_token: &tokio_util::sync::CancellationToken,
-) {
+) -> Option<String> {
     if cancel_token.is_cancelled() {
-        return;
+        return None;
     }
     let call_id = call.id;
     let tool_name = call.function.name;
@@ -245,14 +308,15 @@ async fn run_one_tool(
         Err(e) => (format!("Error executing {}: invalid tool arguments JSON: {}", tool_name, e), false),
     };
     if cancel_token.is_cancelled() {
-        return;
+        return None;
     }
     let duration_ms = start_tool.elapsed().as_millis();
     corex_core::ForensicLogger::log_tool_call(&tool_name, &call_id, &args_str, &output, duration_ms, success);
     // Spill oversized outputs on the background worker task so the main TUI event loop thread
     // never blocks on synchronous `/tmp/corex-spill-*` file writes inside `on_tool_done`.
     let output = corex_core::spill_large_output(&tool_name, output);
-    let _ = tx.send((gen, StreamEvent::ToolExecutionDone { call_id, output })).await;
+    let _ = tx.send((gen, StreamEvent::ToolExecutionDone { call_id, output: output.clone() })).await;
+    Some(output)
 }
 
 /// Output kept from a `!command`, from its end, as for finished background tasks.
@@ -461,6 +525,27 @@ mod tests {
         let restart = ToolCall::new("s", "run_shell_command", r#"{"command":"sudo systemctl restart nginx"}"#);
         assert_eq!(first_sudo_command(&[read.clone(), ls.clone()]), None);
         assert!(first_sudo_command(&[read, ls, restart]).is_some_and(|c| c.contains("systemctl restart nginx")));
+    }
+
+    #[test]
+    fn first_sudo_command_preserves_full_compound_command() {
+        let compound = ToolCall::new(
+            "s",
+            "run_shell_command",
+            r#"{"command":"sudo -v; echo \"sudo_exit=$?\"; ls -la /var/lib/waydroid 2>&1"}"#,
+        );
+        assert_eq!(
+            first_sudo_command(&[compound]).as_deref(),
+            Some(r#"sudo -v; echo "sudo_exit=$?"; ls -la /var/lib/waydroid 2>&1"#)
+        );
+    }
+
+    #[test]
+    fn sudo_auth_failure_detection_handles_localized_and_askpass_messages() {
+        assert!(is_sudo_auth_failure("Sorry, try again.\nsudo: 1 incorrect password attempt"));
+        assert!(is_sudo_auth_failure("Lo sentimos, vuelva a intentarlo.\nsudo: 1 intento de contraseña incorrecto"));
+        assert!(is_sudo_auth_failure("sudo: authentication failed (stopped after 1 attempt)"));
+        assert!(!is_sudo_auth_failure("sudo: a password is required"));
     }
 
     #[tokio::test]

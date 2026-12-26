@@ -3,7 +3,7 @@
 > **Corex** — High-Performance Autonomous AI Coding Agent for DeepSeek API & Local LLMs.
 
 [![npm version](https://img.shields.io/npm/v/@sluisr/corex?color=blue)](https://www.npmjs.com/package/@sluisr/corex)
-[![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/sluisr/corex/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/bathypelagic-oss/corex/blob/main/LICENSE)
 
 ## 📦 Installation
 
@@ -47,8 +47,8 @@ cx -p "Analyze this project and run all unit tests"
 
 * **Official Website:** [corex.sluisr.com](https://corex.sluisr.com)
 * **Discord Community:** [discord.gg/MGMt6M6Yx](https://discord.gg/MGMt6M6Yx)
-* **GitHub Repository:** [github.com/sluisr/corex](https://github.com/sluisr/corex)
-* **Bug Reports & Issues:** [github.com/sluisr/corex/issues](https://github.com/sluisr/corex/issues)
+* **GitHub Repository:** [github.com/bathypelagic-oss/corex](https://github.com/bathypelagic-oss/corex)
+* **Bug Reports & Issues:** [github.com/bathypelagic-oss/corex/issues](https://github.com/bathypelagic-oss/corex/issues)
 * **Changelog:** [corex.sluisr.com/changelog](https://corex.sluisr.com/changelog)
 
 ---

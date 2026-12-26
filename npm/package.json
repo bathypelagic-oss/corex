@@ -1,6 +1,6 @@
 {
   "name": "@sluisr/corex",
-  "version": "0.15.0",
+  "version": "0.16.1",
   "description": "Corex — High-Performance Autonomous AI Terminal Coding Agent for DeepSeek, Gemini, Claude, OpenAI & Local LLMs",
   "bin": {
     "cx": "bin/cx.js",
@@ -40,10 +40,10 @@
   "homepage": "https://corex.sluisr.com",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sluisr/corex.git"
+    "url": "git+https://github.com/bathypelagic-oss/corex.git"
   },
   "bugs": {
-    "url": "https://github.com/sluisr/corex/issues"
+    "url": "https://github.com/bathypelagic-oss/corex/issues"
   },
   "license": "AGPL-3.0-only"
 }

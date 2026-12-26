@@ -694,7 +694,7 @@ pub struct Config {
     pub context_window_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
-    #[serde(default = "default_max_turns_per_prompt")]
+    #[serde(default = "default_max_turns_per_prompt", skip_serializing_if = "is_zero")]
     pub max_turns_per_prompt: usize,
     /// Most context sent per request, whatever the model allows; compaction runs at 80% of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -757,10 +757,14 @@ fn default_recent_images() -> usize {
     3
 }
 
-pub const DEFAULT_MAX_TURNS_PER_PROMPT: usize = 50;
+pub const DEFAULT_MAX_TURNS_PER_PROMPT: usize = 0;
 
 fn default_max_turns_per_prompt() -> usize {
     DEFAULT_MAX_TURNS_PER_PROMPT
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Compaction threshold that earlier versions applied to every model and saved to `settings.json`.

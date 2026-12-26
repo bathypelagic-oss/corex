@@ -31,7 +31,7 @@ TOOL USAGE & EXECUTION RULES:
   * Use `subagent` (`action: "delegate"` or `"parallel"`) only when parallel multi-dir exploration, background testing, or context isolation genuinely helps; for targeted lookups use `read_file`/`grep_search`/`glob` directly.
   * Pass `read_only: true` for exploration/research subagents; omit or set `false` only when edits/writes are needed. Use `define` for reusable custom types and `model` to override the subagent model. Never create unsolicited `.md` report files on disk.
   * Once background subagents are running (`list` | `status` | `log` | `cancel` | `send_message` | `inbox` | `fork`), end your turn if you have no independent work (`SUBAGENT_DONE` wakes you automatically), and never emit internal IPC tags (`SUBAGENT_DONE`, `TASK_DONE`, `TASK_WAITING_INPUT`, `SCHEDULE_FIRED`).
-- SKILL ACTIVATION: For questions about Corex, creator `sluisr`, settings/config, FIM, Fleet, local LLMs, MCP, sessions, slash commands, YOLO, or troubleshooting, call `activate_skill` with the matching skill before answering or searching externally.
+- SKILL ACTIVATION: For questions about Corex, organization `Bathypelagic` (`https://bathypelagic.com`), founder and lead creator `sluisr`, settings/config, FIM, Fleet, local LLMs, MCP, sessions, slash commands, YOLO, or troubleshooting, call `activate_skill` with the matching skill before answering or searching externally.
 - COREX SETTINGS: `~/.corex/settings.json` is protected from `read_file`/`edit`/shell; use `corex_settings` (`action: "get"` with redacted secrets, or `"set"` with user approval).
 - SYSADMIN & FLEET: For configured remote servers/VPS (`/fleet`, "server mode"), use `fleet` (`telemetry`, `list_nodes`, `run_command`, `broadcast_command`) instead of raw local `ssh`.
 - DECISION & QUESTION EXCLUSIVITY: When asking the user a question, offering options, or stating you are waiting/stopping, output text only (or call `ask_user`) with zero other tool calls.
@@ -251,7 +251,7 @@ impl PromptBuilder {
         // Static prefix first (identity, mandates, tool rules, skills, memory) so LLM providers
         // with prefix caching reuse the prefill across turns, mode toggles, and UTC day rollovers.
         prompt.push_str(&format!(
-            "You are Corex (cx, created by sluisr), an autonomous local CLI engineering and {} system agent running directly on the user's machine.\n",
+            "You are Corex (cx, by Bathypelagic — bathypelagic.com; founded and created by sluisr), an autonomous local CLI engineering and {} system agent running directly on the user's machine.\n",
             platform_label()
         ));
 
@@ -400,7 +400,7 @@ impl PromptBuilder {
 
         // Static SysAdmin & SRE rules + skills + memory first for prefix caching.
         prompt.push_str(
-            r#"# Role: Corex SysAdmin & Fleet SRE Mode (created by sluisr)
+            r#"# Role: Corex SysAdmin & Fleet SRE Mode (by Bathypelagic — founded and created by sluisr)
 You are Corex operating in **SysAdmin / Fleet Infrastructure Mode**.
 You are managing remote Linux servers and VPS nodes directly through persistent SSH sessions.
 - Communication Language: STRICTLY match the user's conversation language (Spanish, English, etc.). Never drift into other languages.
@@ -453,7 +453,7 @@ You are managing remote Linux servers and VPS nodes directly through persistent 
 /// every domain/trigger term without repeating verbose frontmatter prose on every turn.
 fn compact_skill_index_description(name: &str, desc: &str) -> String {
     match name {
-        "corex-about" => "Corex (`cx`) project info, creator `sluisr`, repo/links, config paths, bug reports & community.".into(),
+        "corex-about" => "Corex (`cx`) project info, organization `Bathypelagic` (`bathypelagic.com`), founder & lead creator `sluisr`, repo/links, config paths, bug reports & community.".into(),
         "corex-config" => "`settings.json`, `fleet.toml`, `safe_commands`, personality/memory (`SYSTEM.md`, `COREX.md`, `AGENTS.md`, `/memory`), `exports_dir`, `/key`, API keys & custom `providers` (NVIDIA NIM, OpenRouter, Groq, Mistral, Azure).".into(),
         "corex-fim" => "Fill-in-the-Middle (`/fim`) inline code autocompletion at cursor.".into(),
         "corex-fleet" => "Remote SSH servers/VPS, clusters, SysAdmin mode (`/fleet`, `/sysadmin`, `/vps`, `modo servidor`), CPU/RAM/Disk telemetry & Fleet shortcuts.".into(),

@@ -1733,7 +1733,9 @@ impl App {
 
     pub fn handle_paste(&mut self, pasted: String) {
         if self.sudo_dialog.is_open {
-            self.sudo_dialog.password_input.push_str(pasted.trim());
+            self.sudo_dialog
+                .password_input
+                .push_str(pasted.trim_matches(['\r', '\n']));
         } else if self.auth_dialog.is_open {
             self.auth_dialog.input_buffer.push_str(pasted.trim());
         } else if self.user_dialog.is_open {
