@@ -1,6 +1,6 @@
 # Corex (`cx` & `cxs`)
 
-> High-performance autonomous terminal agent for software engineering & server infrastructure automation (DeepSeek, Gemini, Claude, OpenAI & Local LLMs), written in native Rust.
+> High-performance autonomous terminal agent for software engineering & server infrastructure automation (DeepSeek, Gemini, Claude, OpenAI & Local LLMs), written in native Rust. Published under **[Bathypelagic](https://bathypelagic.com)** (featuring the **Pixel Medusa** mascot in the TUI banner).
 
 [![Release](https://img.shields.io/github/v/release/bathypelagic-oss/corex?style=flat-square&color=2563eb&label=release)](https://github.com/bathypelagic-oss/corex/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/bathypelagic-oss/corex/ci.yml?style=flat-square&label=ci)](https://github.com/bathypelagic-oss/corex/actions)
@@ -50,8 +50,10 @@ Unlike traditional terminal assistants built on Node.js or Python runtimes, Core
 - **Real-Time Prompt Queuing:** Type or paste follow-up prompts while the model is streaming responses. Queued items run sequentially without interrupting generation.
 - **Fuzzy Diff Patch Engine (`apply_patch`) & Inline Diffs:** Precise unified diff patching with whitespace tolerance, accurate line offset calculation, CRLF/LF line ending preservation, and inline coloured `+`/`-` diff previews when edits land (full patch with `Ctrl+O`).
 - **File Locks & Protected Paths:** File-level advisory concurrency locks (`file_lock.rs`) across parallel background tasks and processes, plus protection of sensitive files (SSH keys, GPG credentials, git configs) even in standard YOLO mode (`-y`; `--yolo-all` removes restrictions explicitly).
-- **Session Audit Log & Latency Telemetry:** A plain-text log of every tool call, shell command and LLM exchange, with millisecond timestamps, TTFT, throughput and cache savings, in `~/.corex/logs/corex-forensic-YYYY-MM-DD.log`, kept for 7 days. It is not signed or encrypted; pasted text is never written to it, and `COREX_FORENSIC_LOG=0` turns it off.
+- **Session Audit Log (Opt-in) & Latency Telemetry:** Forensic logging of tool calls, shell commands, and LLM exchanges is disabled by default to avoid unnecessary disk writes; enable it with `COREX_FORENSIC_LOG=1` (plain-text log in `~/.corex/logs/corex-forensic-YYYY-MM-DD.log`, 7-day retention; pasted text is never written).
 - **Global & Workspace Personality (`SYSTEM.md`):** Loads every instruction file it finds (`~/.corex/SYSTEM.md`, `COREX.md`, `AGENTS.md`, `DEEPSEEK.md`, global first, then the workspace); `/memory list` shows which ones are in use.
+- **Dynamic Subagents & Timers/Cron (`schedule`):** Free-form subagents with custom `define` types, `parallel` fan-out (up to 16 concurrent), live `send_message`/`inbox`, `fork`, per-subagent `model` overrides, and a docked `/agents` live inspector — plus persistent one-shot timers and 5-field UTC cron jobs (`schedule`).
+- **Native Windows Platform Parity:** Automatic shell selector (`pwsh` → `powershell.exe` → Git `bash.exe` → `cmd.exe`), Win32 clipboard/image paste, WinRT Toast notifications, and Named Pipe `corex-browser` bridge.
 - **Clipboard Integration:** Copies text through `wl-copy`, `xclip`/`xsel` or OSC 52, and pastes images, or copied image files, with `Ctrl+V` (as `[Image #N]`) for models that can see them. `Alt+V` pastes the text only. Code blocks copy with one click on `⧉ copy`, without the rail or the line breaks added to fit the screen.
 - **KV Cache Preservation & Parallel Tool Execution:** Static mandates, skills and memory sit at the front of the prompt ahead of dynamic runtime context, tool definitions are sorted deterministically, HTTP connections are pooled with keep-alive, and independent tool calls run concurrently. `/stats` reports TTFT, turn duration, tool time and cache hit rate.
 - **Non-Blocking Authentication:** Silent AskPass integration for Linux `sudo`, git, and SSH commands, plus contextual non-intrusive provider auth.
@@ -155,6 +157,9 @@ Everything below is optional and only needed for the feature you want to use:
 - **Building from source.** A Rust toolchain (2021 edition) — see [Method 6](#method-6-build-from-source).
 
 ### Method 1: Pre-compiled Binary (Recommended for Linux, macOS & Android)
+
+> [!IMPORTANT]
+> **Upgrading from `v0.16.0` or older?** Because the repository moved from `sluisr/corex` to `bathypelagic-oss/corex`, `cx update` on `<= v0.16.0` may report `Untrusted release download URL`. Re-run the install command below once; starting from `v0.16.1`, automatic `cx update` works normally again.
 
 Install via the official installation script:
 
@@ -366,7 +371,7 @@ Corex can work in a tab of your own browser: open a page, read it, click, type, 
 
 - Corex only acts in the tabs it opens, kept in a Corex tab group. Closing them, or pressing **Release tabs** in the extension, takes them back.
 - While Corex works, the browser shows *"Corex Browser Bridge started debugging this browser"*: that is how Chromium browsers show the `debugger` permission the extension uses to click and type.
-- Supported on Linux (including Flatpak browsers) and macOS. Use `/browser status` to verify the extension, manifest and live socket, or `/browser repair` to re-register the native host. Snap browsers and Windows are not supported yet.
+- Supported on Linux (including Flatpak browsers), macOS, and Windows (Named Pipes bridge). Use `/browser status` to verify the extension, manifest and live socket, or `/browser repair` to re-register the native host. Snap browsers are not supported yet.
 
 ### Non-Interactive / Scripting Mode
 
@@ -413,7 +418,9 @@ Within the interactive TUI, type `/` to access built-in commands:
 | `/fleet` / `/sysadmin` / `/vps` | Open interactive Fleet dual-pane console: select remote VPS nodes, view metrics & attach PTY. |
 | `/export [md\|txt\|html] [full]` | Save the chat to `~/.corex/exports/<project>/` (or `exports_dir`) as Markdown, text or an HTML page to print to PDF. |
 | `/model` (alias `/models`) | Master-detail catalog: select provider/model (DeepSeek, Gemini, Claude, OpenAI, Groq, Local) & tune CoT sliders. |
-| `/settings` | Interactive settings panel (context limit, mouse capture, wheel acceleration, tool output preferences). |
+| `/settings` | Tabbed settings panel (`Model & Context`, `Interface & Alerts`, display presets `minimal`/`balanced`/`full`/`custom`, edit diff viewer, mouse capture, tool logs, and thinking display). |
+| `/agents` (aliases `/agent`, `/subagents`) | Live 4 Hz subagent inspector panel (`list`, `status <id\|#n>`, `cancel <id\|all>`, `send <id> <msg>`, `defs`) with `↑↓`, `Enter`, `k` cancel, `m` message, and `a` active filter. |
+| `/btw <question>` / `/btw copy` | Ask an ephemeral side question without mutating chat history or breaking the KV prefix cache. |
 | `/context-limit [auto\|128k\|256k\|512k]` | Cap the context sent per request below the model's full window. |
 | `/server-tools [on\|off]` | Let `deepseek-flash` run DeepSeek's server-side web search and URL reading inside reasoning. |
 | `/browser [status\|repair]` | Inspect Corex Browser Bridge status (detected browsers, installed extension version, native host manifest, live socket) or repair the native host link. |
@@ -454,9 +461,11 @@ Corex exposes native tools directly to the reasoning engine:
 - **`apply_patch`:** Atomic unified diff patch tool with fuzzy whitespace tolerance, offset calculation, and CRLF/LF line ending preservation.
 - **File System:** `read_file`, `write_file`, `edit`, `list_directory`, `glob`, and `grep`.
 - **`run_shell_command`:** Sandboxed shell execution with safety checks, adaptive background detachment, and sudo AskPass.
-- **`manage_task`:** Background process manager supporting process inspection, signals, and standard input forwarding.
-- **`web_search` & `web_fetch`:** Live search engine integration and clean HTML-to-markdown extraction.
-- **`subagent`:** Parallel delegation and management (`delegate`, `list`, `status`, `log`, `wait`, `cancel`) for specialized autonomous subagents (`scout`, `tester`, `researcher`, `worker`) with context isolation, optional `isolated: true` detached `git worktree` sandboxing, and reactive completion notifications (`delegate_subagent` / `manage_subagents` remain as aliases).
+- **`manage_task`:** Unified non-blocking manager for background shell PIDs, `sub_...` subagents, and `sched_...` schedules (`list`, `status`, `kill`, `send_input`, `snapshot`) with disk logs (`~/.corex/logs/tasks/`), incremental deltas, and waiting-for-input alerts.
+- **`schedule`:** Native persistent one-shot timers (`duration_seconds`, optional `timer_condition`) and 5-field UTC cron jobs (`cron_expression`, `max_iterations`, `is_daemon`) persisted in `~/.corex/state/schedules.json`.
+- **`search_sessions`:** Full-text case-insensitive search across saved normal and Fleet sessions with workspace filtering, hit-count/recency ranking, and UTF-8-safe snippets.
+- **`web_search` & `web_fetch`:** Live search engine integration and clean HTML-to-markdown extraction (free SSRF-checked direct HTTP before falling back to paid DeepSeek Fetch).
+- **`subagent`:** Dynamic subagents without fixed roles (`define`, `agents`, `parallel`, `send_message`, `inbox`, `fork`, `model`) supporting up to 16 concurrent subagents, custom capability flags, context isolation, recursion depth enforcement (`MAX_SUBAGENT_DEPTH = 2`), and reactive completion notifications.
 - **`diagnostics`:** Auto-detects and runs native project type-checkers (`cargo check`, `tsc --noEmit`, `pyright`, `go vet`) returning concise file:line:col errors and warnings.
 - **`write_todos`:** Multi-step autonomous task tracking and verification.
 - **Persistent Memory:** Context retention across runs via `~/.corex/COREX.md` (global), `./COREX.md` / `./AGENTS.md` (project) and private per-project notes in `~/.corex/projects/`.
@@ -480,7 +489,10 @@ Configuration and logs are stored globally in `~/.corex/` and can be overridden 
 | `.corex/settings.json` | Project-level workspace settings overrides (secrets automatically stripped before git). |
 | `~/.corex/flash_settings.json` | CoT reasoning depth configuration for Flash. |
 | `~/.corex/pro_settings.json` | Deep reasoning configuration for Pro. |
-| `~/.corex/logs/` | Daily forensic audit logs (`corex-forensic-YYYY-MM-DD.log`, 7-day retention). |
+| `~/.corex/state/` | Structured runtime state: saved sessions, `subagents.json`, `agents.json`, `schedules.json`, `tasks.json`, `mode.json` (per-directory mode), and session lock files. |
+| `~/.corex/cache/` | Cached metadata such as reasoning cache and update check cache. |
+| `~/.corex/runtime/` | Ephemeral runtime files (lock/askpass staging directories). |
+| `~/.corex/logs/` | Task logs (`~/.corex/logs/tasks/`) and optional daily forensic audit logs (when `COREX_FORENSIC_LOG=1`, 7-day retention). |
 | `~/.corex/locks/` | Advisory per-path concurrency file locks (`<hash>.lock`). |
 
 Corex reads only `.corex/` and `~/.corex/`. It never reads `~/.gemini` or `~/.deepseek`, so it can run next to Gemini CLI or deepseek-cli without sharing their settings or instructions.
@@ -518,9 +530,11 @@ Earlier versions saved `"compact_threshold_tokens": 95000` to `settings.json`; t
 | `--upgrade` (or `cx update`), `--force`, `--beta` | Update in place; `--force` reinstalls even when up to date; `--beta` (`--pre`) includes pre-release builds when newer than stable. |
 | `--completions <shell>` | Print the shell completion script. |
 | `--fleet` (or `cxs`) | Open the Fleet console. |
+| `--no-local` | Disable local SLM override for a single run. |
+| `--balance` | Query DeepSeek account balance non-interactively and exit. |
 | `COREX_HOME` | Override `~/.corex` to isolate settings, credentials and sessions per instance. |
 | `COREX_KEYRING=0` | Keep API keys in `~/.corex/credentials.json` instead of the system keyring. |
-| `COREX_FORENSIC_LOG=0` | Do not write the session audit log in `~/.corex/logs/`. |
+| `COREX_FORENSIC_LOG=1` | Opt-in to writing the session audit log in `~/.corex/logs/` (disabled by default since `v0.16.0`). |
 | `COREX_NOTIFY=0` | Disable terminal (OSC 9 + BEL) and desktop notifications when Corex finishes a long turn or asks for approval. |
 
 ---
@@ -528,7 +542,8 @@ Earlier versions saved `"compact_threshold_tokens": 95000` to `settings.json`; t
 ## License & Commercial Licensing
 
 - **Open Source License:** GNU Affero General Public License v3.0 ([AGPL-3.0-only](LICENSE)).
-- **Author:** [sluisr](https://sluisr.com/) (`contact@sluisr.com`)
+- **Organization:** [Bathypelagic](https://bathypelagic.com) (mascot: **Pixel Medusa**)
+- **Founder & Author:** [sluisr](https://sluisr.com/) (`contact@sluisr.com`)
 - **Website:** [https://corex.sluisr.com](https://corex.sluisr.com)
 - **Discord:** [Join Corex Discord](https://discord.gg/MGMt6M6Yx)
 - **Repository:** [https://github.com/bathypelagic-oss/corex](https://github.com/bathypelagic-oss/corex)
