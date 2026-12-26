@@ -134,6 +134,7 @@ pub const BANNER_TEXT_COLUMN: usize = 12;
 pub const BANNER_MUTED: Color = Color::Rgb(120, 130, 142);
 
 /// Returns the current animation frame index (calm ~450ms step, zero allocations).
+#[allow(dead_code)]
 pub fn medusa_frame() -> usize {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -283,7 +284,7 @@ pub fn render_gradient_logo_themed(
     let chevron = chevron_style_for(theme);
     let (emblem_top, emblem_bottom) = emblem();
 
-    let medusa = medusa_rows_at(medusa_frame());
+    let medusa = medusa_rows();
     let muted = Style::default().fg(muted_gray);
     let local_tag = || Span::styled(engine_mode, Style::default().fg(theme.success));
     let title = vec![

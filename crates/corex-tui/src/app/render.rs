@@ -1872,7 +1872,7 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         &app.theme,
     );
     let mut loc_spans = vec![Span::raw("  ")];
-    loc_spans.extend(crate::ascii::medusa_rows_at(crate::ascii::medusa_frame())[2].clone());
+    loc_spans.extend(crate::ascii::medusa_rows()[2].clone());
     loc_spans.push(Span::raw("  "));
     loc_spans.push(Span::styled(app.shorten_path(), Style::default().fg(app.theme.muted)));
     let location = Line::from(loc_spans);

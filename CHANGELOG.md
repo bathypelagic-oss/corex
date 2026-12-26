@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - or `npm install -g @sluisr/corex`
     - or `cargo install corex-cli --locked`
   - Starting from **`v0.16.1`**, automatic in-place updates (`cx update`) work normally again from `bathypelagic-oss/corex`.
-- **Bathypelagic Pixel Medusa banner**: replaced the TUI startup chevron emblem with the animated Bathypelagic Pixel Medusa (`8×6` truecolor half-blocks in `crates/corex-tui/src/ascii.rs`, subtle 4-frame tentacle sway at `450 ms`) and updated the header org label to `bathypelagic`.
+- **Bathypelagic Pixel Medusa banner**: replaced the TUI startup chevron emblem with the **Pixel Medusa**, the official mascot of **[Bathypelagic](https://bathypelagic.com)** (`8×6` truecolor half-blocks in `crates/corex-tui/src/ascii.rs`, static for now), and updated the header org label to `bathypelagic`.
 
 ### Fixed
 - **Prevented repeated `sudo` PAM failures and credential leaks on bad passwords**:
