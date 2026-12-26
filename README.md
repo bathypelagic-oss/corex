@@ -8,6 +8,10 @@
 [![Rust](https://img.shields.io/badge/rust-2021-f97316?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
+<p align="center">
+  <img src="assets/corex-demo.gif" alt="Corex v0.16.1 running cargo test, patching CIDR bugs, adding --json, and passing tests in Rust" width="100%" />
+</p>
+
 ---
 
 ## Contents
