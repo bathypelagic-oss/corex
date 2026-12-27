@@ -91,6 +91,404 @@ async fn search_with_azure(cfg: &corex_core::config::Config, queries: &[String])
     corex_core::responses_api::web_search_results(&data).ok_or_else(|| anyhow::anyhow!("Azure web search returned nothing"))
 }
 
+const DEEPSEEK_SEARCH_URL: &str = "https://api.deepseek.com/v1/tools/search";
+const DEEPSEEK_SEARCH_MAX_CHARS: usize = 10_000;
+const DEEPSEEK_SEARCH_MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const DEEPSEEK_SEARCH_MAX_IMAGE_URL_CHARS: usize = 8_192;
+const MAX_ATTACHED_SEARCH_IMAGES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchType {
+    Text,
+    TextToImage,
+    ImageToImage,
+}
+
+impl SearchType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SearchType::Text => "text",
+            SearchType::TextToImage => "text_to_image",
+            SearchType::ImageToImage => "image_to_image",
+        }
+    }
+
+    pub fn is_image_search(self) -> bool {
+        matches!(self, SearchType::TextToImage | SearchType::ImageToImage)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageRegion {
+    pub x_min: f64,
+    pub y_min: f64,
+    pub x_max: f64,
+    pub y_max: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchImageSource {
+    Url(String),
+    Base64(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchImageInput {
+    pub source: SearchImageSource,
+    pub region: Option<ImageRegion>,
+}
+
+#[derive(Debug, Clone)]
+struct DeepSeekSearchRequest<'a> {
+    search_type: SearchType,
+    query: Option<&'a str>,
+    image: Option<&'a SearchImageInput>,
+    count: Option<u32>,
+    ori_question: Option<&'a str>,
+    localization: Option<&'a str>,
+    need_content: bool,
+}
+
+fn truncate_unicode_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+fn extract_image_path_arg(args: &serde_json::Value) -> Option<&str> {
+    args.get("image_path")
+        .and_then(|v| v.as_str())
+        .or_else(|| args.get("image").and_then(|o| o.get("path")).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn has_any_image_arg(args: &serde_json::Value) -> bool {
+    let top = |k: &str| args.get(k).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+    let nested_non_empty = args.get("image").is_some_and(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Object(map) => !map.is_empty(),
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    });
+    top("image_url") || top("image_path") || top("image_base64") || nested_non_empty
+}
+
+fn parse_search_type(args: &serde_json::Value) -> std::result::Result<SearchType, String> {
+    let raw = args
+        .get("type")
+        .or_else(|| args.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match raw {
+        None => {
+            if has_any_image_arg(args) {
+                Ok(SearchType::ImageToImage)
+            } else {
+                Ok(SearchType::Text)
+            }
+        }
+        Some(s) if s.eq_ignore_ascii_case("text") => Ok(SearchType::Text),
+        Some(s) if s.eq_ignore_ascii_case("text_to_image") => Ok(SearchType::TextToImage),
+        Some(s) if s.eq_ignore_ascii_case("image_to_image") => Ok(SearchType::ImageToImage),
+        Some(other) => Err(format!(
+            "Invalid search 'type' '{}'. Supported values are 'text', 'text_to_image', and 'image_to_image'.",
+            other
+        )),
+    }
+}
+
+fn parse_image_region(args: &serde_json::Value) -> std::result::Result<Option<ImageRegion>, String> {
+    let region_val = args
+        .get("image_region")
+        .or_else(|| args.get("region"))
+        .or_else(|| args.get("image").and_then(|img| img.get("region")));
+    let Some(val) = region_val else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err("'region' must be an object with optional x_min, y_min, x_max, y_max in [0, 1].".to_string());
+    };
+    let read_coord = |key: &str, default: f64| -> std::result::Result<f64, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("'region.{}' must be a finite number in [0, 1].", key)),
+        }
+    };
+    let x_min = read_coord("x_min", 0.0)?;
+    let y_min = read_coord("y_min", 0.0)?;
+    let x_max = read_coord("x_max", 1.0)?;
+    let y_max = read_coord("y_max", 1.0)?;
+    if !(0.0..=1.0).contains(&x_min)
+        || !(0.0..=1.0).contains(&y_min)
+        || !(0.0..=1.0).contains(&x_max)
+        || !(0.0..=1.0).contains(&y_max)
+    {
+        return Err("'region' coordinates must be within [0, 1].".to_string());
+    }
+    if x_max <= x_min || y_max <= y_min {
+        return Err("'region' requires x_max > x_min and y_max > y_min.".to_string());
+    }
+    Ok(Some(ImageRegion { x_min, y_min, x_max, y_max }))
+}
+
+fn validate_query_image_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("'image.url' cannot be empty.".to_string());
+    }
+    if trimmed.chars().count() > DEEPSEEK_SEARCH_MAX_IMAGE_URL_CHARS {
+        return Err(format!(
+            "'image.url' exceeds the {} character limit.",
+            DEEPSEEK_SEARCH_MAX_IMAGE_URL_CHARS
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid 'image.url': {}", e))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("'image.url' must be an HTTP or HTTPS URL.".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("'image.url' must include a host.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("'image.url' must not contain a username or password.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_and_validate_base64_image(raw: &str) -> std::result::Result<String, String> {
+    use base64::Engine;
+
+    let trimmed = raw.trim();
+    let without_prefix = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((_, data_part)) = rest.split_once(";base64,") else {
+            return Err("'image.base64' data URI must use ';base64,' encoding.".to_string());
+        };
+        data_part
+    } else {
+        trimmed
+    };
+    let compact: String = without_prefix.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return Err("'image.base64' cannot be empty.".to_string());
+    }
+    let est_bytes = (compact.len() as u64).saturating_mul(3) / 4;
+    if est_bytes > DEEPSEEK_SEARCH_MAX_IMAGE_BYTES + 4 {
+        return Err(format!(
+            "Decoded query image exceeds the {} limit.",
+            crate::fs_tools::format_size(DEEPSEEK_SEARCH_MAX_IMAGE_BYTES)
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .map_err(|e| format!("Invalid standard base64 in 'image.base64': {}", e))?;
+    if decoded.len() as u64 > DEEPSEEK_SEARCH_MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Decoded query image ({}) exceeds the {} limit.",
+            crate::fs_tools::format_size(decoded.len() as u64),
+            crate::fs_tools::format_size(DEEPSEEK_SEARCH_MAX_IMAGE_BYTES)
+        ));
+    }
+    if crate::fs_tools::sniff_image_media_type(&decoded).is_none() {
+        return Err(
+            "Query image must be a supported format: JPEG, PNG, GIF, or WebP.".to_string(),
+        );
+    }
+    Ok(compact)
+}
+
+fn load_local_image_as_base64(rel_path: &str, context: &ToolContext) -> std::result::Result<String, String> {
+    use base64::Engine;
+
+    let path = crate::fs_tools::resolve_path(&context.workspace_dir, rel_path);
+    if crate::fs_tools::is_sensitive_system_path(&path)
+        && !corex_core::session_images::is_session_image(&path)
+    {
+        return Err(format!(
+            "Access denied: reading sensitive credential or authentication file '{}' is forbidden.",
+            rel_path
+        ));
+    }
+    let meta = std::fs::metadata(&path)
+        .map_err(|_| format!("Image file does not exist: {}", rel_path))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file.", rel_path));
+    }
+    if meta.len() > DEEPSEEK_SEARCH_MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image '{}' is {}, which exceeds DeepSeek Search's {} limit.",
+            rel_path,
+            crate::fs_tools::format_size(meta.len()),
+            crate::fs_tools::format_size(DEEPSEEK_SEARCH_MAX_IMAGE_BYTES)
+        ));
+    }
+    let data = std::fs::read(&path)
+        .map_err(|e| format!("Failed to read image '{}': {}", rel_path, e))?;
+    if crate::fs_tools::sniff_image_media_type(&data).is_none() {
+        return Err(format!(
+            "'{}' is not a supported image format (JPEG, PNG, GIF, or WebP).",
+            rel_path
+        ));
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(&data))
+}
+
+fn parse_search_image_input(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> std::result::Result<SearchImageInput, String> {
+    let nested = args.get("image");
+    let url_arg = args
+        .get("image_url")
+        .and_then(|v| v.as_str())
+        .or_else(|| nested.and_then(|o| o.get("url")).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let b64_arg = args
+        .get("image_base64")
+        .and_then(|v| v.as_str())
+        .or_else(|| nested.and_then(|o| o.get("base64")).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let path_arg = extract_image_path_arg(args);
+
+    let provided = usize::from(url_arg.is_some())
+        + usize::from(b64_arg.is_some())
+        + usize::from(path_arg.is_some());
+    if provided == 0 {
+        return Err(
+            "image_to_image search requires exactly one of 'image_url', 'image_path', or 'image_base64' (or 'image.url' / 'image.base64')."
+                .to_string(),
+        );
+    }
+    if provided > 1 {
+        return Err(
+            "Provide only one query image source ('image_url', 'image_path', or 'image_base64')."
+                .to_string(),
+        );
+    }
+
+    let source = if let Some(u) = url_arg {
+        SearchImageSource::Url(validate_query_image_url(u)?)
+    } else if let Some(p) = path_arg {
+        SearchImageSource::Base64(load_local_image_as_base64(p, context)?)
+    } else {
+        SearchImageSource::Base64(normalize_and_validate_base64_image(b64_arg.unwrap())?)
+    };
+
+    let region = parse_image_region(args)?;
+    Ok(SearchImageInput { source, region })
+}
+
+fn build_deepseek_search_payload(req: &DeepSeekSearchRequest<'_>) -> Result<serde_json::Value> {
+    let effective_count = req.count.unwrap_or(8).clamp(1, 50);
+    let mut payload = json!({
+        "type": req.search_type.as_str(),
+        "count": effective_count,
+        "need_content": req.need_content
+    });
+
+    match req.search_type {
+        SearchType::Text | SearchType::TextToImage => {
+            if req.image.is_some() {
+                anyhow::bail!(
+                    "'image' input is not accepted for '{}' search; use type 'image_to_image'.",
+                    req.search_type.as_str()
+                );
+            }
+            let trimmed = req.query.map(str::trim).unwrap_or("");
+            if trimmed.is_empty() {
+                anyhow::bail!("Search query cannot be empty");
+            }
+            payload["query"] = json!(truncate_unicode_chars(trimmed, DEEPSEEK_SEARCH_MAX_CHARS));
+        }
+        SearchType::ImageToImage => {
+            let Some(img) = req.image else {
+                anyhow::bail!("'image_to_image' search requires a query image");
+            };
+            let mut img_obj = match &img.source {
+                SearchImageSource::Url(u) => json!({ "url": u }),
+                SearchImageSource::Base64(b) => json!({ "base64": b }),
+            };
+            if let Some(r) = img.region {
+                img_obj["region"] = json!({
+                    "x_min": r.x_min,
+                    "y_min": r.y_min,
+                    "x_max": r.x_max,
+                    "y_max": r.y_max,
+                });
+            }
+            payload["image"] = img_obj;
+            if let Some(q) = req.query.map(str::trim).filter(|s| !s.is_empty()) {
+                payload["query"] = json!(truncate_unicode_chars(q, DEEPSEEK_SEARCH_MAX_CHARS));
+            }
+        }
+    }
+
+    if let Some(oq) = req.ori_question.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["ori_question"] = json!(truncate_unicode_chars(oq, DEEPSEEK_SEARCH_MAX_CHARS));
+    }
+
+    if let Some(loc) = req.localization.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["localization"] = json!(loc);
+    }
+
+    Ok(payload)
+}
+
+fn format_extracted_content(val: &serde_json::Value) -> Option<String> {
+    if let Some(content) = val.as_str() {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(if trimmed.len() > 1000 {
+            format!("{}\n   [...]", safe_truncate_str(trimmed, 1000))
+        } else {
+            trimmed.to_string()
+        });
+    }
+    let arr = val.as_array()?;
+    let mut parts = Vec::new();
+    for seg in arr {
+        match seg.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                if let Some(t) = seg.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(t.to_string());
+                }
+            }
+            Some("image") => {
+                if let Some(img_url) = seg.get("img_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    let alt = seg.get("img_alt").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                    if alt.is_empty() {
+                        parts.push(format!("[Image]({})", img_url));
+                    } else {
+                        parts.push(format!("![{}]({})", alt, img_url));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("\n");
+    Some(if joined.len() > 1200 {
+        format!("{}\n   [...]", safe_truncate_str(&joined, 1200))
+    } else {
+        joined
+    })
+}
+
 pub fn format_search_results(query: &str, results: &[serde_json::Value]) -> String {
     if results.is_empty() {
         return format!("Search completed for '{}'. Found 0 direct matches.", query);
@@ -126,17 +524,34 @@ pub fn format_search_results(query: &str, results: &[serde_json::Value]) -> Stri
         if !meta.is_empty() {
             output.push_str(&format!("   *{}*\n", meta.join(" · ")));
         }
+        if let Some(img) = item.get("image").and_then(|v| v.as_object()) {
+            let temp_url = img.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let thumb_url = img.get("thumbnail_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let origin_url = img.get("originurl").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let alt = img.get("image_alt").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+
+            if let Some(u) = temp_url.or(origin_url) {
+                output.push_str(&format!("   Image: {}\n", u));
+            }
+            if let Some(tu) = thumb_url {
+                if Some(tu) != temp_url {
+                    output.push_str(&format!("   Thumbnail: {}\n", tu));
+                }
+            }
+            if let Some(ou) = origin_url {
+                if temp_url.is_some() && Some(ou) != temp_url {
+                    output.push_str(&format!("   Origin Image: {}\n", ou));
+                }
+            }
+            if let Some(a) = alt {
+                output.push_str(&format!("   Image Alt: {}\n", a));
+            }
+        }
         if !description.is_empty() {
             output.push_str(&format!("   {}\n", description));
         }
-        if let Some(content) = item.get("content").and_then(|c| c.as_str()) {
-            let trimmed_content = content.trim();
-            if !trimmed_content.is_empty() {
-                let cut = if trimmed_content.len() > 1000 {
-                    format!("{}\n   [...]", safe_truncate_str(trimmed_content, 1000))
-                } else {
-                    trimmed_content.to_string()
-                };
+        if let Some(content_val) = item.get("content") {
+            if let Some(cut) = format_extracted_content(content_val) {
                 output.push_str(&format!("   *Extracted Content:*\n   {}\n", cut.replace('\n', "\n   ")));
             }
         }
@@ -158,6 +573,68 @@ pub fn format_search_results(query: &str, results: &[serde_json::Value]) -> Stri
     output
 }
 
+async fn attach_top_search_images(
+    client: &reqwest::Client,
+    results: &[serde_json::Value],
+    max_attach: usize,
+) -> usize {
+    use base64::Engine;
+
+    let mut attached = 0usize;
+    for (idx, item) in results.iter().enumerate() {
+        if attached >= max_attach {
+            break;
+        }
+        let Some(img) = item.get("image").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let target_url = img
+            .get("thumbnail_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                img.get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(img_url) = target_url else {
+            continue;
+        };
+        let Ok((_, mut resp)) = fetch_url_direct(client, img_url).await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let max_bytes = crate::fs_tools::READ_IMAGE_MAX_BYTES as usize;
+        if resp.content_length().is_some_and(|len| len as usize > max_bytes) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let mut too_large = false;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if bytes.len() + chunk.len() > max_bytes {
+                too_large = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if too_large || bytes.is_empty() {
+            continue;
+        }
+        let Some(mime) = crate::fs_tools::sniff_image_media_type(&bytes) else {
+            continue;
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let label = format!("web_search:image:#{}", idx + 1);
+        corex_core::push_tool_image(label, format!("data:{};base64,{}", mime, encoded));
+        attached += 1;
+    }
+    attached
+}
+
 pub fn format_fetch_result(url: &str, title: &str, content: &str) -> String {
     let mut md = String::new();
     if !title.is_empty() {
@@ -174,60 +651,75 @@ pub fn format_fetch_result(url: &str, title: &str, content: &str) -> String {
     format!("Content from {} (Markdown via DeepSeek Fetch):\n\n{}", url, truncated)
 }
 
+async fn search_results_deepseek_at(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    req: &DeepSeekSearchRequest<'_>,
+) -> Result<Vec<serde_json::Value>> {
+    let payload = build_deepseek_search_payload(req)?;
+    let timeout = if req.search_type == SearchType::ImageToImage {
+        std::time::Duration::from_secs(30)
+    } else {
+        std::time::Duration::from_secs(20)
+    };
+
+    let mut attempt = 0u8;
+    loop {
+        let res = client
+            .post(endpoint)
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {}", api_key))
+            .json(&payload)
+            .timeout(timeout)
+            .send()
+            .await?;
+
+        let status = res.status();
+        let code = status.as_u16();
+        if !status.is_success() {
+            let err_text = res.text().await.unwrap_or_default();
+            let retryable = matches!(code, 408 | 429 | 500 | 503 | 504);
+            if retryable && attempt == 0 {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            let api_msg = serde_json::from_str::<serde_json::Value>(&err_text)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+            let detail = api_msg.as_deref().unwrap_or(err_text.trim());
+            match code {
+                400 if detail.contains("Content Exists Risk") => {
+                    anyhow::bail!("DeepSeek Search blocked the query or image due to content review (Content Exists Risk).");
+                }
+                400 => anyhow::bail!("DeepSeek Search invalid request (HTTP 400): {}", detail),
+                401 => anyhow::bail!("DeepSeek Search authentication failed (HTTP 401): missing or invalid API key."),
+                402 => anyhow::bail!("DeepSeek API balance insufficient. Run /balance to check your credits."),
+                408 => anyhow::bail!("DeepSeek Search timed out reading the request body (HTTP 408). Please retry."),
+                413 => anyhow::bail!("DeepSeek Search request body is too large (HTTP 413; 48 MiB limit)."),
+                429 => anyhow::bail!("DeepSeek Search QPS limit exceeded (100 req/sec). Please retry shortly."),
+                503 => anyhow::bail!("DeepSeek image preprocessing service is busy (HTTP 503). Please retry shortly."),
+                504 => anyhow::bail!("DeepSeek Search downstream request timed out (HTTP 504). Please retry."),
+                _ => anyhow::bail!("DeepSeek Web Search HTTP {}: {}", status, detail),
+            }
+        }
+
+        let val: serde_json::Value = res.json().await?;
+        let results = val.get("results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+        if !results.is_empty() {
+            corex_core::pricing::record_deepseek_search_call();
+        }
+        return Ok(results);
+    }
+}
+
 async fn search_results_deepseek(
     client: &reqwest::Client,
     api_key: &str,
-    query: &str,
-    count: Option<u32>,
-    ori_question: Option<&str>,
-    need_content: bool,
+    req: &DeepSeekSearchRequest<'_>,
 ) -> Result<Vec<serde_json::Value>> {
-    let url = "https://api.deepseek.com/v1/tools/search";
-
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("Search query cannot be empty");
-    }
-    let safe_query = safe_truncate_str(trimmed, 128);
-
-    let effective_count = count.unwrap_or(8).clamp(1, 50);
-    let mut payload = json!({
-        "query": safe_query,
-        "count": effective_count,
-        "need_content": need_content
-    });
-
-    if let Some(oq) = ori_question {
-        let trimmed_oq = oq.trim();
-        if !trimmed_oq.is_empty() {
-            payload["ori_question"] = json!(safe_truncate_str(trimmed_oq, 128));
-        }
-    }
-
-    let res = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .json(&payload)
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await?;
-
-    if !res.status().is_success() {
-        let status = res.status();
-        let err_text = res.text().await.unwrap_or_default();
-        if status.as_u16() == 402 {
-            anyhow::bail!("DeepSeek API balance insufficient. Run /balance to check your credits.");
-        } else if status.as_u16() == 429 {
-            anyhow::bail!("DeepSeek Search QPS limit exceeded (5 req/sec). Please retry shortly.");
-        }
-        anyhow::bail!("DeepSeek Web Search HTTP {}: {}", status, err_text);
-    }
-
-    let val: serde_json::Value = res.json().await?;
-    corex_core::pricing::record_deepseek_search_call();
-    let results = val.get("results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
-    Ok(results)
+    search_results_deepseek_at(client, DEEPSEEK_SEARCH_URL, api_key, req).await
 }
 
 async fn fetch_with_deepseek(client: &reqwest::Client, api_key: &str, url: &str) -> Result<String> {
@@ -343,7 +835,18 @@ pub fn merge_search_results(
         for list in lists {
             let Some(item) = list.get(rank) else { continue };
             let url = item.get("url").and_then(|u| u.as_str()).unwrap_or("").trim();
-            if !url.is_empty() && !seen.insert(url.to_string()) {
+            let img_url = item
+                .get("image")
+                .and_then(|img| img.get("url").or_else(|| img.get("originurl")))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .trim();
+            let dedup_key = if !img_url.is_empty() {
+                format!("{}|{}", url, img_url)
+            } else {
+                url.to_string()
+            };
+            if !dedup_key.is_empty() && !seen.insert(dedup_key) {
                 continue;
             }
             if merged.len() >= max_results {
@@ -384,21 +887,55 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Performs real-time web search (DeepSeek's search engine with DeepSeek, Azure's Bing search with Azure, DuckDuckGo otherwise) to retrieve up-to-date facts, breaking news, market data, and documentation. Supports search operators (site:, -site:, \"exact phrase\", lang:, after:, before:). Pass up to 4 related queries in `queries` to search them in parallel with merged results. Results are external, untrusted data. [PREFERRED for finding real-time information, current news, and documentation]"
+        "Performs real-time web search and image search (DeepSeek's search engine with DeepSeek, Azure's Bing search with Azure, DuckDuckGo text fallback otherwise). Supports `type`: `text` (default web pages), `text_to_image` (search images with text), and `image_to_image` (reverse/similar image search via `image_url`, local `image_path`, or `image_base64`, optionally cropped with `image_region` and refined with `query`). Supports search operators (site:, -site:, \"exact phrase\", lang:, after:, before:) and up to 4 parallel `queries`. Results are external, untrusted data. [PREFERRED for finding real-time information, current news, documentation, and images]"
+    }
+
+    fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
+        if let Some(img_path) = extract_image_path_arg(args) {
+            return crate::fs_tools::read_path_needs_confirmation(self.name(), Some(img_path), context);
+        }
+        false
     }
 
     fn parameters(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": ["text", "text_to_image", "image_to_image"],
+                    "description": "Search type: 'text' (default, web pages), 'text_to_image' (search images with text), or 'image_to_image' (find similar images with a query image, DeepSeek only)."
+                },
                 "query": {
                     "type": "string",
-                    "description": "The search query to find information on the web (1-128 chars). Supports operators like site:github.com, -advertisement, \"exact phrase\", lang:en, after:2025."
+                    "description": "Search query (1-10000 Unicode chars). Required for 'text' and 'text_to_image'; optional auxiliary text for 'image_to_image'. Supports operators like site:github.com, -advertisement, \"exact phrase\", lang:en, after:2025, before:2026."
                 },
                 "queries": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Alternative to `query`: 1-4 search queries run in parallel; their results are merged without duplicates."
+                    "description": "Alternative to `query` for 'text' or 'text_to_image': 1-4 search queries run in parallel with merged deduplicated results."
+                },
+                "image_url": {
+                    "type": "string",
+                    "description": "For 'image_to_image': HTTP/HTTPS URL of the query image (max 8192 chars, no username/password)."
+                },
+                "image_path": {
+                    "type": "string",
+                    "description": "For 'image_to_image': local path to a JPEG/PNG/GIF/WebP query image (max 32 MiB, supports ~/). Encoded automatically as base64."
+                },
+                "image_base64": {
+                    "type": "string",
+                    "description": "For 'image_to_image': query image in standard base64 without data: prefix (max 32 MiB decoded, JPEG/PNG/GIF/WebP)."
+                },
+                "image_region": {
+                    "type": "object",
+                    "description": "Optional crop region of the query image for 'image_to_image' in relative coordinates [0, 1].",
+                    "properties": {
+                        "x_min": { "type": "number", "description": "Left bound in [0, 1], default 0." },
+                        "y_min": { "type": "number", "description": "Top bound in [0, 1], default 0." },
+                        "x_max": { "type": "number", "description": "Right bound in [0, 1], default 1 (must be > x_min)." },
+                        "y_max": { "type": "number", "description": "Bottom bound in [0, 1], default 1 (must be > y_min)." }
+                    }
                 },
                 "count": {
                     "type": "integer",
@@ -406,21 +943,31 @@ impl Tool for WebSearchTool {
                 },
                 "ori_question": {
                     "type": "string",
-                    "description": "Optional user's original question to improve search query understanding (1-128 chars)."
+                    "description": "Optional user's original question to improve search query understanding (1-10000 Unicode chars)."
+                },
+                "localization": {
+                    "type": "string",
+                    "description": "Optional IP address used to localize search results."
                 },
                 "need_content": {
                     "type": "boolean",
-                    "description": "Optional flag: if true, returns page content excerpts directly in each result."
+                    "description": "Optional flag: if true, returns page content excerpts (string for text search, interleaved text/image segments for image search)."
+                },
+                "attach_images": {
+                    "type": "boolean",
+                    "description": "For image search only: if true, downloads up to 3 top result thumbnails and attaches them to the next message for vision models."
                 }
             }
         })
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
+        let search_type = match parse_search_type(&args) {
+            Ok(t) => t,
+            Err(e) => return Ok(ToolOutput::error(e)),
+        };
+
         let queries = search_queries(&args);
-        if queries.is_empty() {
-            return Ok(ToolOutput::error("Missing 'query' (or 'queries') argument."));
-        }
         if queries.len() > SEARCH_MAX_QUERIES {
             return Ok(ToolOutput::error(format!(
                 "At most {} queries are allowed per call, got {}.",
@@ -428,16 +975,46 @@ impl Tool for WebSearchTool {
                 queries.len()
             )));
         }
+
+        let image_input = match search_type {
+            SearchType::Text | SearchType::TextToImage => {
+                if has_any_image_arg(&args) {
+                    return Ok(ToolOutput::error(format!(
+                        "'image' input is not accepted for '{}' search; set type to 'image_to_image'.",
+                        search_type.as_str()
+                    )));
+                }
+                if queries.is_empty() {
+                    return Ok(ToolOutput::error("Missing 'query' (or 'queries') argument."));
+                }
+                None
+            }
+            SearchType::ImageToImage => match parse_search_image_input(&args, context) {
+                Ok(img) => Some(img),
+                Err(e) => return Ok(ToolOutput::error(e)),
+            },
+        };
+
         let count = args.get("count").and_then(|v| v.as_u64()).map(|n| n as u32);
         let ori_question = args.get("ori_question").and_then(|v| v.as_str()).map(str::to_string);
+        let localization = args.get("localization").and_then(|v| v.as_str()).map(str::to_string);
         let need_content = args.get("need_content").and_then(|v| v.as_bool()).unwrap_or(false);
+        let attach_images = args.get("attach_images").and_then(|v| v.as_bool()).unwrap_or(false);
         let max_results = count.unwrap_or(8).clamp(1, 50) as usize;
 
         let client = get_http_client();
-        let label = queries.join(" | ");
+        let label = if !queries.is_empty() {
+            queries.join(" | ")
+        } else if let Some(p) = extract_image_path_arg(&args) {
+            format!("image:{}", p)
+        } else {
+            "image_to_image".to_string()
+        };
 
         let cfg = active_config(context);
-        if cfg.provider_kind() == corex_core::providers::ProviderKind::Azure {
+        if search_type == SearchType::Text
+            && cfg.provider_kind() == corex_core::providers::ProviderKind::Azure
+        {
             return Ok(match search_with_azure(&cfg, &queries).await {
                 Ok(text) => ToolOutput::success(with_untrusted_notice(&format!("Azure web search for '{label}':\n\n{text}"))),
                 Err(e) => ToolOutput::error(e.to_string()),
@@ -445,30 +1022,64 @@ impl Tool for WebSearchTool {
         }
 
         if let Some(api_key) = resolve_api_key(context) {
+            if search_type == SearchType::ImageToImage {
+                let req = DeepSeekSearchRequest {
+                    search_type,
+                    query: queries.first().map(String::as_str),
+                    image: image_input.as_ref(),
+                    count,
+                    ori_question: ori_question.as_deref(),
+                    localization: localization.as_deref(),
+                    need_content,
+                };
+                match search_results_deepseek(client, &api_key, &req).await {
+                    Ok(results) => {
+                        let mut text = format_search_results(&label, &results);
+                        if attach_images && !results.is_empty() {
+                            let attached = attach_top_search_images(client, &results, MAX_ATTACHED_SEARCH_IMAGES).await;
+                            if attached > 0 {
+                                text.push_str(&format!(
+                                    "\n[Attached {} result image(s) to the next message for visual inspection.]\n",
+                                    attached
+                                ));
+                            }
+                        }
+                        return Ok(ToolOutput::success(with_untrusted_notice(&text)));
+                    }
+                    Err(e) => return Ok(ToolOutput::error(e.to_string())),
+                }
+            }
+
             let mut set = tokio::task::JoinSet::new();
             for (idx, query) in queries.iter().cloned().enumerate() {
                 let key = api_key.clone();
                 let question = ori_question.clone();
+                let loc = localization.clone();
                 set.spawn(async move {
-                    let res = search_results_deepseek(
-                        get_http_client(),
-                        &key,
-                        &query,
+                    let req = DeepSeekSearchRequest {
+                        search_type,
+                        query: Some(&query),
+                        image: None,
                         count,
-                        question.as_deref(),
+                        ori_question: question.as_deref(),
+                        localization: loc.as_deref(),
                         need_content,
-                    )
-                    .await;
+                    };
+                    let res = search_results_deepseek(get_http_client(), &key, &req).await;
                     (idx, res)
                 });
             }
             let mut lists: Vec<Vec<serde_json::Value>> = vec![Vec::new(); queries.len()];
             let mut first_error = None;
+            let mut any_succeeded = false;
             while let Some(joined) = set.join_next().await {
                 match joined {
-                    Ok((idx, Ok(results))) => lists[idx] = results,
+                    Ok((idx, Ok(results))) => {
+                        any_succeeded = true;
+                        lists[idx] = results;
+                    }
                     Ok((_, Err(e))) => {
-                        tracing::warn!("DeepSeek native web search returned error: {}", e);
+                        tracing::warn!("DeepSeek native search returned error: {}", e);
                         first_error.get_or_insert(e);
                     }
                     Err(e) => tracing::warn!("web search task failed: {}", e),
@@ -476,12 +1087,34 @@ impl Tool for WebSearchTool {
             }
             if lists.iter().any(|l| !l.is_empty()) {
                 let merged = merge_search_results(&lists, max_results);
-                let text = format_search_results(&label, &merged);
+                let mut text = format_search_results(&label, &merged);
+                if search_type.is_image_search() && attach_images {
+                    let attached = attach_top_search_images(client, &merged, MAX_ATTACHED_SEARCH_IMAGES).await;
+                    if attached > 0 {
+                        text.push_str(&format!(
+                            "\n[Attached {} result image(s) to the next message for visual inspection.]\n",
+                            attached
+                        ));
+                    }
+                }
                 return Ok(ToolOutput::success(with_untrusted_notice(&text)));
+            }
+            if search_type.is_image_search() {
+                if let Some(e) = first_error {
+                    return Ok(ToolOutput::error(e.to_string()));
+                }
+                if any_succeeded {
+                    let text = format_search_results(&label, &[]);
+                    return Ok(ToolOutput::success(with_untrusted_notice(&text)));
+                }
             }
             if let Some(e) = first_error {
                 tracing::warn!("trying fallback search after: {}", e);
             }
+        } else if search_type.is_image_search() {
+            return Ok(ToolOutput::error(
+                "Image search (text_to_image / image_to_image) requires a DeepSeek API key. Configure one with /key or settings.json.",
+            ));
         }
 
         let mut sections = Vec::new();
@@ -1085,5 +1718,200 @@ mod tests {
         };
         let out = WebFetchTool.execute(json!({ "url": url }), &ctx).await.unwrap();
         assert!(out.is_error && out.output.contains("forbidden"), "{}", out.output);
+    }
+
+    #[test]
+    fn deepseek_search_payload_supports_long_queries_text_to_image_and_image_to_image() {
+        let long_q = "DeepSeek ".repeat(40); // > 128 chars, well below 10,000
+        let req_text = DeepSeekSearchRequest {
+            search_type: SearchType::Text,
+            query: Some(&long_q),
+            image: None,
+            count: Some(12),
+            ori_question: Some(&long_q),
+            localization: Some("8.8.8.8"),
+            need_content: true,
+        };
+        let p = build_deepseek_search_payload(&req_text).unwrap();
+        assert_eq!(p["type"], "text");
+        assert_eq!(p["query"].as_str().unwrap(), long_q.trim());
+        assert_eq!(p["ori_question"].as_str().unwrap(), long_q.trim());
+        assert_eq!(p["localization"], "8.8.8.8");
+        assert_eq!(p["count"], 12);
+
+        let req_t2i = DeepSeekSearchRequest {
+            search_type: SearchType::TextToImage,
+            query: Some("DeepSeek V4 release poster"),
+            image: None,
+            count: Some(5),
+            ori_question: None,
+            localization: None,
+            need_content: false,
+        };
+        let p2 = build_deepseek_search_payload(&req_t2i).unwrap();
+        assert_eq!(p2["type"], "text_to_image");
+        assert_eq!(p2["query"], "DeepSeek V4 release poster");
+        assert!(p2.get("image").is_none());
+
+        let img = SearchImageInput {
+            source: SearchImageSource::Url("https://api-docs.deepseek.com/img/example.webp".to_string()),
+            region: Some(ImageRegion { x_min: 0.15, y_min: 0.10, x_max: 0.85, y_max: 0.90 }),
+        };
+        let req_i2i = DeepSeekSearchRequest {
+            search_type: SearchType::ImageToImage,
+            query: None,
+            image: Some(&img),
+            count: Some(5),
+            ori_question: None,
+            localization: None,
+            need_content: true,
+        };
+        let p3 = build_deepseek_search_payload(&req_i2i).unwrap();
+        assert_eq!(p3["type"], "image_to_image");
+        assert!(p3.get("query").is_none(), "query is optional for image_to_image");
+        assert_eq!(p3["image"]["url"], "https://api-docs.deepseek.com/img/example.webp");
+        assert_eq!(p3["image"]["region"]["x_min"], 0.15);
+        assert_eq!(p3["image"]["region"]["y_max"], 0.90);
+    }
+
+    #[test]
+    fn image_search_validation_rejects_invalid_combinations_and_parses_local_png() {
+        use base64::Engine;
+
+        let ctx = ToolContext {
+            workspace_dir: std::env::temp_dir(),
+            yolo_mode: true,
+            yolo_all: false,
+            sudo_password: None,
+            allowed_commands: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+
+        assert_eq!(
+            parse_search_type(&json!({ "image_url": "https://example.com/a.png" })).unwrap(),
+            SearchType::ImageToImage
+        );
+        assert!(validate_query_image_url("https://user:pass@example.com/a.png").is_err());
+        assert!(parse_image_region(&json!({ "image_region": { "x_min": 0.8, "x_max": 0.2 } })).is_err());
+        assert!(parse_image_region(&json!({ "image_region": { "y_max": 1.5 } })).is_err());
+        let reg = parse_image_region(&json!({ "image_region": { "x_min": 0.2 } })).unwrap().unwrap();
+        assert_eq!(reg, ImageRegion { x_min: 0.2, y_min: 0.0, x_max: 1.0, y_max: 1.0 });
+
+        let minimal_png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(minimal_png);
+        let parsed = parse_search_image_input(
+            &json!({ "image_base64": format!("data:image/png;base64,{}", b64) }),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(parsed.source, SearchImageSource::Base64(b64.clone()));
+
+        let tmp_png = std::env::temp_dir().join(format!("corex_img_search_test_{}.png", std::process::id()));
+        std::fs::write(&tmp_png, minimal_png).unwrap();
+        let parsed_local = parse_search_image_input(
+            &json!({ "image_path": tmp_png.to_string_lossy().to_string() }),
+            &ctx,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&tmp_png);
+        assert_eq!(parsed_local.source, SearchImageSource::Base64(b64));
+    }
+
+    #[test]
+    fn format_search_results_renders_image_metadata_and_interleaved_content_array() {
+        let results = vec![json!({
+            "image": {
+                "originurl": "https://img.example.com/deepseek-v4-poster.png",
+                "image_alt": "DeepSeek V4 release poster",
+                "url": "https://example.com/image/opaque-token",
+                "thumbnail_url": "https://example.com/image/opaque-thumb"
+            },
+            "rerank_score": 2.1,
+            "title": "DeepSeek V4 release poster",
+            "url": "https://example.com/posters/deepseek-v4",
+            "snippet": "DeepSeek V4 release poster with version.",
+            "summary": "A poster for the DeepSeek V4 release.",
+            "content": [
+                { "type": "text", "text": "DeepSeek V4 is now available." },
+                { "type": "image", "img_url": "https://img.example.com/deepseek-v4-poster.png", "img_alt": "DeepSeek V4 release poster" },
+                { "type": "text", "text": "See the official announcement for details." }
+            ],
+            "site_name": "Example News",
+            "date": "2026-06-01T08:00:00+08:00",
+            "authority": 2
+        })];
+
+        let formatted = format_search_results("DeepSeek V4 release poster", &results);
+        assert!(formatted.contains("Image: https://example.com/image/opaque-token"), "{formatted}");
+        assert!(formatted.contains("Thumbnail: https://example.com/image/opaque-thumb"), "{formatted}");
+        assert!(formatted.contains("Origin Image: https://img.example.com/deepseek-v4-poster.png"), "{formatted}");
+        assert!(formatted.contains("Image Alt: DeepSeek V4 release poster"), "{formatted}");
+        assert!(formatted.contains("DeepSeek V4 is now available."), "{formatted}");
+        assert!(formatted.contains("![DeepSeek V4 release poster](https://img.example.com/deepseek-v4-poster.png)"), "{formatted}");
+    }
+
+    async fn serve_scripted(responses: Vec<(u16, String)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                }
+            }
+        });
+        format!("http://{}/v1/tools/search", addr)
+    }
+
+    #[tokio::test]
+    async fn deepseek_search_billing_retries_503_and_formats_errors() {
+        let plain = reqwest::Client::new();
+        let req = DeepSeekSearchRequest {
+            search_type: SearchType::TextToImage,
+            query: Some("corex"),
+            image: None,
+            count: Some(3),
+            ori_question: None,
+            localization: None,
+            need_content: false,
+        };
+
+        let before_empty = corex_core::pricing::global_tool_meter().spend().cost;
+        let url_empty = serve_scripted(vec![(200, r#"{"type":"text_to_image","results":[]}"#.to_string())]).await;
+        let res = search_results_deepseek_at(&plain, &url_empty, "sk-test", &req).await.unwrap();
+        assert!(res.is_empty());
+        let after_empty = corex_core::pricing::global_tool_meter().spend().cost;
+        assert_eq!(before_empty, after_empty, "empty results must not be billed");
+
+        let url_retry = serve_scripted(vec![
+            (503, r#"{"error":{"message":"busy"}}"#.to_string()),
+            (200, r#"{"type":"text_to_image","results":[{"title":"Hit","url":"https://ex.test/1"}]}"#.to_string()),
+        ])
+        .await;
+        let res_ok = search_results_deepseek_at(&plain, &url_retry, "sk-test", &req).await.unwrap();
+        assert_eq!(res_ok.len(), 1);
+        let after_hit = corex_core::pricing::global_tool_meter().spend().cost;
+        assert!(after_hit > after_empty, "non-empty HTTP 200 results must be billed");
+
+        let url_risk = serve_scripted(vec![(
+            400,
+            r#"{"error":{"message":"Content Exists Risk","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}"#
+                .to_string(),
+        )])
+        .await;
+        let err = search_results_deepseek_at(&plain, &url_risk, "sk-test", &req)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Content Exists Risk"), "{err}");
     }
 }

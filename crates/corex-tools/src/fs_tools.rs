@@ -20,7 +20,11 @@ pub(crate) use corex_core::lock_path;
 /// would otherwise leak secrets without ever prompting the user), so it is the single source of
 /// truth for "this path holds credentials". Callers should pass a canonicalized path when the
 /// file may be reached through a symlink.
-fn is_sensitive_system_path_raw(path: &Path) -> bool {
+fn starts_with_ci(bytes: &[u8], prefix: &str) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn is_sensitive_system_path_slow(path: &Path) -> bool {
     const SECRET_DIRS: &[&str] = &[".ssh", ".gnupg", ".corex", ".deepseek"];
     const SECRET_FILES: &[&str] = &[".askpass_cred", ".git-credentials", ".netrc", ".npmrc"];
     const SECRET_PAIRS: &[(&str, &str)] = &[(".aws", "credentials"), (".docker", "config.json"), (".kube", "config")];
@@ -47,6 +51,79 @@ fn is_sensitive_system_path_raw(path: &Path) -> bool {
     }
 
     lower.starts_with("/proc/") && (lower.ends_with("/environ") || lower.ends_with("/mem"))
+}
+
+fn is_sensitive_system_path_raw(path: &Path) -> bool {
+    const SECRET_DIRS: &[&str] = &[".ssh", ".gnupg", ".corex", ".deepseek"];
+    const SECRET_FILES: &[&str] = &[".askpass_cred", ".git-credentials", ".netrc", ".npmrc"];
+    const SECRET_PAIRS: &[(&str, &str)] = &[(".aws", "credentials"), (".docker", "config.json"), (".kube", "config")];
+    const SYSTEM_FILES: &[&str] = &["shadow", "gshadow", "sudoers"];
+
+    let mut rooted = false;
+    let mut first: Option<&str> = None;
+    let mut prev: Option<&str> = None;
+    let mut last: Option<&str> = None;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::RootDir => {
+                rooted = true;
+                continue;
+            }
+            std::path::Component::Prefix(_) => continue,
+            _ => {}
+        }
+        let Some(name) = comp.as_os_str().to_str() else {
+            return is_sensitive_system_path_slow(path);
+        };
+        let bytes = name.as_bytes();
+        if bytes.first() == Some(&b'.') {
+            let secret_file = SECRET_FILES.iter().any(|f| {
+                name.eq_ignore_ascii_case(f)
+                    || (bytes.len() > f.len() && starts_with_ci(bytes, f) && bytes[f.len()] == b'.')
+            });
+            if secret_file || SECRET_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d)) {
+                return true;
+            }
+        }
+        if let Some(p) = prev {
+            if p.as_bytes().first() == Some(&b'.') {
+                if SECRET_PAIRS
+                    .iter()
+                    .any(|(a, b)| p.eq_ignore_ascii_case(a) && name.eq_ignore_ascii_case(b))
+                {
+                    return true;
+                }
+            } else if rooted
+                && p.len() == 3
+                && p.eq_ignore_ascii_case("etc")
+                && SYSTEM_FILES.iter().any(|f| starts_with_ci(bytes, f))
+            {
+                return true;
+            }
+        }
+        if first.is_none() {
+            first = Some(name);
+        }
+        prev = Some(name);
+        last = Some(name);
+    }
+
+    let Some(last) = last else {
+        return false;
+    };
+    let last_bytes = last.as_bytes();
+    if last_bytes.first() == Some(&b'.')
+        && (last.eq_ignore_ascii_case(".env") || starts_with_ci(last_bytes, ".env."))
+        && !last.eq_ignore_ascii_case(".env.example")
+        && !last.eq_ignore_ascii_case(".env.sample")
+        && !last.eq_ignore_ascii_case(".env.template")
+    {
+        return true;
+    }
+    rooted
+        && first.is_some_and(|f| f.len() == 4 && f.eq_ignore_ascii_case("proc"))
+        && (last.eq_ignore_ascii_case("environ") || last.eq_ignore_ascii_case("mem"))
 }
 
 pub fn is_sensitive_system_path(path: &Path) -> bool {
@@ -502,6 +579,8 @@ impl Tool for ReadFileTool {
 
     fn description(&self) -> &'static str {
         "Reads a file. Text comes back with line numbers and optional start/end ranges (paginated). \
+         When the selected lines exceed the read budget, the output is cut at a line boundary and \
+         the notice carries the exact content_offset byte to resume from. \
          PNG/JPEG/GIF/WebP images are shown to you in the next message (vision models; 5 MB max). \
          With ocr=true, a PDF, Word, PowerPoint or scanned image is read through DeepSeek OCR: only with the DeepSeek provider active (it uploads the file to DeepSeek, billed per page). \
          [PREFERRED instead of shell cat]"
@@ -526,6 +605,10 @@ impl Tool for ReadFileTool {
                 "end_line": {
                     "type": "integer",
                     "description": "Optional 1-indexed end line number."
+                },
+                "content_offset": {
+                    "type": "integer",
+                    "description": "Optional byte offset into the rendered line range. Use the content_offset from a previous call's truncation notice to continue reading."
                 },
                 "ocr": {
                     "type": "boolean",
@@ -614,6 +697,10 @@ impl Tool for ReadFileTool {
 
         let start_line = args.get("start_line").and_then(|v| v.as_u64()).map(|v| v as usize);
         let end_line = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let content_offset = ["content_offset", "byte_offset", "ContentOffset", "ByteOffset"]
+            .into_iter()
+            .find_map(|k| args.get(k).and_then(|v| v.as_u64()))
+            .unwrap_or(0) as usize;
 
         let default_limit = 1000;
         let s = start_line.unwrap_or(1).saturating_sub(1);
@@ -648,8 +735,7 @@ impl Tool for ReadFileTool {
 
         observe_file(&path);
 
-        let mut output = String::new();
-        let mut shown_end = s;
+        let mut block = String::new();
         for (i, line) in lines[s..e].iter().enumerate() {
             let rendered = if line.len() > READ_MAX_LINE_CHARS {
                 let char_count = line.chars().count();
@@ -662,22 +748,70 @@ impl Tool for ReadFileTool {
             } else {
                 (*line).to_string()
             };
-            // Always show at least one line so an oversized read still makes progress.
-            if i > 0 && output.len() + rendered.len() > READ_MAX_OUTPUT_BYTES {
-                break;
-            }
-            output.push_str(&format!("{:4} | {}\n", s + i + 1, rendered));
-            shown_end = s + i + 1;
+            block.push_str(&format!("{:4} | {}\n", s + i + 1, rendered));
         }
-        let e = shown_end;
+        let total_bytes = block.len();
+        let mut offset = content_offset.min(total_bytes);
+        while offset < total_bytes && !block.is_char_boundary(offset) {
+            offset += 1;
+        }
+        if content_offset >= total_bytes && content_offset > 0 {
+            return Ok(ToolOutput::error(format!(
+                "content_offset {} is at or past the end of the selected line range ({} bytes, lines {}-{} of {}). Omit content_offset to start from the beginning.",
+                content_offset,
+                total_bytes,
+                s + 1,
+                e,
+                total_lines
+            )));
+        }
+        let mut end = (offset + READ_MAX_OUTPUT_BYTES).min(total_bytes);
+        while end < total_bytes && !block.is_char_boundary(end) {
+            end += 1;
+        }
+        if end < total_bytes {
+            if let Some(nl) = block[offset..end].rfind('\n') {
+                let cut = offset + nl + 1;
+                if cut > offset {
+                    end = cut;
+                }
+            }
+        }
+        let mut output = block[offset..end].to_string();
 
-        if e < total_lines {
+        if end < total_bytes {
+            let lines_before = block[..offset].matches('\n').count();
+            let lines_shown = block[offset..end].matches('\n').count().max(1);
+            let first_shown = s + 1 + lines_before;
+            let last_shown = (first_shown + lines_shown - 1).min(e);
+            output.push_str(&format!(
+                "\n... [Partial read (lines {}-{} of {}). Content truncated: showing bytes {}-{} of {}. To see more, call read_file again with the same line range and content_offset={}]\n",
+                first_shown,
+                last_shown,
+                total_lines,
+                offset,
+                end,
+                total_bytes,
+                end
+            ));
+            if e < total_lines {
+                output.push_str(&format!(
+                    "... [After this line range, start_line={} continues reading]\n",
+                    e + 1
+                ));
+            }
+        } else if e < total_lines {
             output.push_str(&format!(
                 "\n... [Showing lines {}-{} of {}. Specify start_line={} to continue reading]\n",
                 s + 1,
                 e,
                 total_lines,
                 e + 1
+            ));
+        } else if offset > 0 {
+            output.push_str(&format!(
+                "\n... [End of the selected line range (bytes {}-{} of {}).]\n",
+                offset, end, total_bytes
             ));
         }
 
@@ -1034,6 +1168,254 @@ fn format_edit_preview(old_content: &str, new_content: &str) -> String {
     preview
 }
 
+struct EditOp {
+    old_string: String,
+    new_string: String,
+    allow_multiple: bool,
+}
+
+struct AppliedEdit {
+    content: String,
+    start_line: usize,
+    end_line: usize,
+    tolerant: bool,
+}
+
+/// Parses the single edit pair or the atomic `edits` list (`target`/`replacement` are aliases).
+fn parse_edit_ops(
+    args: &serde_json::Value,
+    default_allow_multiple: bool,
+) -> std::result::Result<Vec<EditOp>, String> {
+    if let Some(raw) = args.get("edits").filter(|v| !v.is_null()) {
+        if args.get("old_string").is_some() || args.get("new_string").is_some() {
+            return Err("Provide either old_string/new_string or edits, not both.".to_string());
+        }
+        let list = raw
+            .as_array()
+            .ok_or("'edits' must be an array of {old_string, new_string} objects.")?;
+        if list.is_empty() {
+            return Err("'edits' cannot be empty. Provide at least one {old_string, new_string} entry.".to_string());
+        }
+        let mut ops = Vec::with_capacity(list.len());
+        for (i, item) in list.iter().enumerate() {
+            let old = ["old_string", "target", "Target", "old_str"]
+                .into_iter()
+                .find_map(|k| item.get(k).and_then(|v| v.as_str()))
+                .ok_or_else(|| format!("edits[{i}] is missing 'old_string'."))?;
+            let new = ["new_string", "replacement", "Replacement", "new_str"]
+                .into_iter()
+                .find_map(|k| item.get(k).and_then(|v| v.as_str()))
+                .ok_or_else(|| format!("edits[{i}] is missing 'new_string'."))?;
+            let allow_multiple = item
+                .get("allow_multiple")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default_allow_multiple);
+            ops.push(EditOp {
+                old_string: old.to_string(),
+                new_string: new.to_string(),
+                allow_multiple,
+            });
+        }
+        return Ok(ops);
+    }
+    let old = args
+        .get("old_string")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'old_string' argument.")?;
+    let new = args
+        .get("new_string")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'new_string' argument.")?;
+    Ok(vec![EditOp {
+        old_string: old.to_string(),
+        new_string: new.to_string(),
+        allow_multiple: default_allow_multiple,
+    }])
+}
+
+/// Exact match, then CRLF-normalized, then trimmed line match; unique unless `allow_multiple`.
+fn apply_edit_content(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+    allow_multiple: bool,
+    rel_path: &str,
+) -> std::result::Result<AppliedEdit, String> {
+    // An empty needle matches at every offset — and exactly once on an empty file — so it would
+    // silently prepend `new_string` at position 0 while reporting a successful replacement.
+    if old_string.is_empty() {
+        return Err(
+            "The 'old_string' argument cannot be empty: it matches everywhere and replaces \
+             nothing meaningful. Provide the exact segment to replace, or use 'write_file' to \
+             create or fully overwrite the file."
+                .to_string(),
+        );
+    }
+    if old_string == new_string {
+        return Err(
+            "'old_string' and 'new_string' are identical, so the edit would change nothing. \
+             Provide the new text you want in place of the old one."
+                .to_string(),
+        );
+    }
+
+    let uniform_crlf = content.contains("\r\n")
+        && content.matches('\n').count() == content.matches("\r\n").count();
+
+    // 1. Fast exact matching
+    let count = content.matches(old_string).count();
+    if count == 1 {
+        let offset = content.find(old_string).unwrap();
+        let start_line = content[..offset].chars().filter(|&c| c == '\n').count() + 1;
+        let replaced_lines = new_string.lines().count().max(1);
+        let end_line = start_line + replaced_lines - 1;
+        return Ok(AppliedEdit {
+            content: content.replacen(old_string, new_string, 1),
+            start_line,
+            end_line,
+            tolerant: false,
+        });
+    }
+    if count > 1 {
+        if !allow_multiple {
+            return Err(format!(
+                "old_string occurs {} times in {}. Specify allow_multiple: true or provide more surrounding context lines.",
+                count, rel_path
+            ));
+        }
+        let first_offset = content.find(old_string).unwrap_or(0);
+        let start_line = content[..first_offset].chars().filter(|&c| c == '\n').count() + 1;
+        let res = content.replace(old_string, new_string);
+        let end_line = res.lines().count().max(start_line);
+        return Ok(AppliedEdit { content: res, start_line, end_line, tolerant: false });
+    }
+
+    // 2. CRLF/LF newline normalization match
+    let content_norm = content.replace("\r\n", "\n");
+    let old_norm = old_string.replace("\r\n", "\n");
+    let new_norm = new_string.replace("\r\n", "\n");
+    let norm_count = content_norm.matches(&old_norm).count();
+
+    if norm_count > 0 {
+        if norm_count > 1 && !allow_multiple {
+            return Err(format!(
+                "old_string occurs {} times in {} (with normalized line endings). Specify allow_multiple: true or provide more surrounding context lines.",
+                norm_count, rel_path
+            ));
+        }
+        let (start_line, res) = if norm_count == 1 {
+            let offset = content_norm.find(&old_norm).unwrap();
+            let start_line = content_norm[..offset].chars().filter(|&c| c == '\n').count() + 1;
+            (start_line, content_norm.replacen(&old_norm, &new_norm, 1))
+        } else {
+            let first_offset = content_norm.find(&old_norm).unwrap_or(0);
+            let start_line = content_norm[..first_offset].chars().filter(|&c| c == '\n').count() + 1;
+            (start_line, content_norm.replace(&old_norm, &new_norm))
+        };
+        let mut res = res;
+        if uniform_crlf {
+            res = res.replace('\n', "\r\n");
+        }
+        let end_line = if norm_count == 1 {
+            start_line + new_norm.lines().count().max(1) - 1
+        } else {
+            res.lines().count().max(start_line)
+        };
+        return Ok(AppliedEdit { content: res, start_line, end_line, tolerant: false });
+    }
+
+    // 3. Flexible line-by-line trimmed matching fallback
+    let content_lines: Vec<&str> = content.lines().collect();
+    let old_lines: Vec<&str> = old_string.lines().collect();
+    let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
+
+    let mut matching_indices = Vec::new();
+    if !old_trimmed.is_empty() && content_lines.len() >= old_trimmed.len() {
+        for i in 0..=content_lines.len() - old_trimmed.len() {
+            let matches_all = (0..old_trimmed.len())
+                .all(|j| content_lines[i + j].trim() == old_trimmed[j]);
+            if matches_all {
+                matching_indices.push(i);
+            }
+        }
+    }
+
+    if matching_indices.len() == 1 || (matching_indices.len() > 1 && allow_multiple) {
+        let mut current_lines: Vec<String> = content_lines.iter().map(|s| s.to_string()).collect();
+        let raw_replacement: Vec<&str> = new_string.lines().collect();
+        let old_base_indent = old_lines
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start().len())
+            .unwrap_or(0);
+        // Apply in reverse order so earlier indices remain valid
+        for &start_idx in matching_indices.iter().rev() {
+            let end_idx = start_idx + old_trimmed.len();
+            if end_idx <= current_lines.len() {
+                let file_base_prefix: String = current_lines[start_idx..end_idx]
+                    .iter()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.chars().take_while(|c| c.is_whitespace()).collect())
+                    .unwrap_or_default();
+                let adjusted_replacement: Vec<String> = raw_replacement
+                    .iter()
+                    .map(|line| {
+                        if line.trim().is_empty() {
+                            String::new()
+                        } else if old_base_indent == 0 && !file_base_prefix.is_empty() && !line.starts_with(&file_base_prefix) {
+                            format!("{}{}", file_base_prefix, line)
+                        } else {
+                            (*line).to_string()
+                        }
+                    })
+                    .collect();
+                current_lines.splice(start_idx..end_idx, adjusted_replacement);
+            }
+        }
+        let line_ending = if uniform_crlf { "\r\n" } else { "\n" };
+        let mut res = current_lines.join(line_ending);
+        if content.ends_with('\n') || content.ends_with("\r\n") {
+            res.push_str(line_ending);
+        }
+        let start_line = matching_indices[0] + 1;
+        let replaced_lines = raw_replacement.len().max(1);
+        let end_line = start_line + replaced_lines - 1;
+        return Ok(AppliedEdit { content: res, start_line, end_line, tolerant: true });
+    }
+    if matching_indices.len() > 1 && !allow_multiple {
+        return Err(format!(
+            "old_string matches {} different locations with trimmed whitespace. Provide more surrounding context lines.",
+            matching_indices.len()
+        ));
+    }
+
+    // Intelligent diagnostic hint
+    let first_non_empty = old_lines.iter().find(|l| !l.trim().is_empty()).map(|l| l.trim());
+    let hint = if let Some(target) = first_non_empty {
+        let candidates: Vec<usize> = content_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.trim() == target)
+            .map(|(i, _)| i + 1)
+            .take(3)
+            .collect();
+        if !candidates.is_empty() {
+            format!(
+                " Hint: Line(s) {:?} match the start of old_string, but surrounding lines or indentation differed.",
+                candidates
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "Target old_string was not found in {}. Ensure exact whitespace and context match.{}",
+        rel_path, hint
+    ))
+}
+
 #[async_trait]
 impl Tool for EditTool {
     fn name(&self) -> &'static str {
@@ -1041,7 +1423,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &'static str {
-        "Replaces exact text within a file (old_string -> new_string). The file must have been read with read_file first. Includes CRLF/LF resilience, whitespace-tolerant fallback matching, intelligent diagnostics, and immediate edit preview. [PREFERRED for surgical code edits]"
+        "Replaces exact text within a file (old_string -> new_string). The file must have been read with read_file first. Pass an 'edits' array to apply several replacements to one file atomically: if any fails, nothing is written. Includes CRLF/LF resilience, whitespace-tolerant fallback matching, intelligent diagnostics, and immediate edit preview. [PREFERRED for surgical code edits]"
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1067,9 +1449,22 @@ impl Tool for EditTool {
                 "allow_multiple": {
                     "type": "boolean",
                     "description": "Whether to replace multiple occurrences if found (default false)."
+                },
+                "edits": {
+                    "type": "array",
+                    "description": "Optional atomic multi-edit: [{old_string, new_string, allow_multiple}] applied in order. If any replacement fails, nothing is written.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" },
+                            "allow_multiple": { "type": "boolean" }
+                        },
+                        "required": ["old_string", "new_string"]
+                    }
                 }
             },
-            "required": ["file_path", "old_string", "new_string"]
+            "required": ["file_path"]
         })
     }
 
@@ -1089,31 +1484,22 @@ impl Tool for EditTool {
 
     fn format_diff(&self, args: &serde_json::Value, workspace: &Path) -> Option<String> {
         let rel_path = file_path_arg(args)?;
-        let old_str = args.get("old_string")?.as_str()?;
-        let new_str = args.get("new_string")?.as_str()?;
-        let allow_multiple = args.get("allow_multiple").and_then(|v| v.as_bool()).unwrap_or(false);
-
         let path = resolve_path(workspace, rel_path);
-        let content = fs::read_to_string(&path).ok()?;
-
-        let (base_content, new_content) = if content.contains(old_str) {
-            let updated = if allow_multiple {
-                content.replace(old_str, new_str)
-            } else {
-                content.replacen(old_str, new_str, 1)
-            };
-            (content, updated)
-        } else {
-            let content_norm = content.replace("\r\n", "\n");
-            let old_norm = old_str.replace("\r\n", "\n");
-            let new_norm = new_str.replace("\r\n", "\n");
-            let updated = if allow_multiple {
-                content_norm.replace(&old_norm, &new_norm)
-            } else {
-                content_norm.replacen(&old_norm, &new_norm, 1)
-            };
-            (content_norm, updated)
-        };
+        let base_content = fs::read_to_string(&path).ok()?;
+        let default_allow_multiple = args.get("allow_multiple").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ops = parse_edit_ops(args, default_allow_multiple).ok()?;
+        let mut new_content = base_content.clone();
+        for op in &ops {
+            new_content = apply_edit_content(
+                &new_content,
+                &op.old_string,
+                &op.new_string,
+                op.allow_multiple,
+                rel_path,
+            )
+            .ok()?
+            .content;
+        }
 
         let diff = TextDiff::from_lines(base_content.as_str(), new_content.as_str());
         let formatted = diff
@@ -1129,30 +1515,11 @@ impl Tool for EditTool {
             Some(p) if !p.trim().is_empty() => p,
             _ => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
         };
-        let old_string = match args.get("old_string").and_then(|v| v.as_str()) {
-            Some(s) => s,
-            None => return Ok(ToolOutput::error("Missing 'old_string' argument.")),
-        };
-        // An empty needle matches at every offset — and exactly once on an empty file — so it would
-        // silently prepend `new_string` at position 0 while reporting a successful replacement.
-        if old_string.is_empty() {
-            return Ok(ToolOutput::error(
-                "The 'old_string' argument cannot be empty: it matches everywhere and replaces \
-                 nothing meaningful. Provide the exact segment to replace, or use 'write_file' to \
-                 create or fully overwrite the file.",
-            ));
-        }
-        let new_string = match args.get("new_string").and_then(|v| v.as_str()) {
-            Some(s) => s,
-            None => return Ok(ToolOutput::error("Missing 'new_string' argument.")),
-        };
-        if old_string == new_string {
-            return Ok(ToolOutput::error(
-                "'old_string' and 'new_string' are identical, so the edit would change nothing. \
-                 Provide the new text you want in place of the old one.",
-            ));
-        }
         let allow_multiple = args.get("allow_multiple").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ops = match parse_edit_ops(&args, allow_multiple) {
+            Ok(ops) => ops,
+            Err(msg) => return Ok(ToolOutput::error(msg)),
+        };
 
         let path = resolve_path(&context.workspace_dir, rel_path);
         if is_sensitive_system_path(&path) {
@@ -1185,156 +1552,30 @@ impl Tool for EditTool {
             Err(e) => return Ok(ToolOutput::error(format!("Failed to read {}: {}", rel_path, e))),
         };
 
-        let uniform_crlf = content.contains("\r\n")
-            && content.matches('\n').count() == content.matches("\r\n").count();
-
-        // 1. Fast exact matching
-        let count = content.matches(old_string).count();
+        let mut modified = content.clone();
+        let mut start_line = 0usize;
+        let mut end_line = 0usize;
         let mut tolerant_match = false;
-        let (modified, start_line, end_line) = if count == 1 {
-            let offset = content.find(old_string).unwrap();
-            let start_line = content[..offset].chars().filter(|&c| c == '\n').count() + 1;
-            let replaced_lines = new_string.lines().count().max(1);
-            let end_line = start_line + replaced_lines - 1;
-            let res = content.replacen(old_string, new_string, 1);
-            (res, start_line, end_line)
-        } else if count > 1 {
-            if !allow_multiple {
-                return Ok(ToolOutput::error(format!(
-                    "old_string occurs {} times in {}. Specify allow_multiple: true or provide more surrounding context lines.",
-                    count, rel_path
-                )));
-            }
-            let first_offset = content.find(old_string).unwrap_or(0);
-            let start_line = content[..first_offset].chars().filter(|&c| c == '\n').count() + 1;
-            let res = content.replace(old_string, new_string);
-            let end_line = res.lines().count().max(start_line);
-            (res, start_line, end_line)
-        } else {
-            // 2. CRLF/LF newline normalization match
-            let content_norm = content.replace("\r\n", "\n");
-            let old_norm = old_string.replace("\r\n", "\n");
-            let new_norm = new_string.replace("\r\n", "\n");
-            let norm_count = content_norm.matches(&old_norm).count();
-
-            if norm_count == 1 {
-                let offset = content_norm.find(&old_norm).unwrap();
-                let start_line = content_norm[..offset].chars().filter(|&c| c == '\n').count() + 1;
-                let replaced_lines = new_norm.lines().count().max(1);
-                let end_line = start_line + replaced_lines - 1;
-                let mut res = content_norm.replacen(&old_norm, &new_norm, 1);
-                if uniform_crlf {
-                    res = res.replace('\n', "\r\n");
-                }
-                (res, start_line, end_line)
-            } else if norm_count > 1 && !allow_multiple {
-                return Ok(ToolOutput::error(format!(
-                    "old_string occurs {} times in {} (with normalized line endings). Specify allow_multiple: true or provide more surrounding context lines.",
-                    norm_count, rel_path
-                )));
-            } else if norm_count > 1 && allow_multiple {
-                let first_offset = content_norm.find(&old_norm).unwrap_or(0);
-                let start_line = content_norm[..first_offset].chars().filter(|&c| c == '\n').count() + 1;
-                let mut res = content_norm.replace(&old_norm, &new_norm);
-                let end_line = res.lines().count().max(start_line);
-                if uniform_crlf {
-                    res = res.replace('\n', "\r\n");
-                }
-                (res, start_line, end_line)
-            } else {
-                // 3. Flexible line-by-line trimmed matching fallback
-                let content_lines: Vec<&str> = content.lines().collect();
-                let old_lines: Vec<&str> = old_string.lines().collect();
-                let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
-
-                let mut matching_indices = Vec::new();
-                if !old_trimmed.is_empty() && content_lines.len() >= old_trimmed.len() {
-                    for i in 0..=content_lines.len() - old_trimmed.len() {
-                        let matches_all = (0..old_trimmed.len())
-                            .all(|j| content_lines[i + j].trim() == old_trimmed[j]);
-                        if matches_all {
-                            matching_indices.push(i);
-                        }
+        for (i, op) in ops.iter().enumerate() {
+            match apply_edit_content(&modified, &op.old_string, &op.new_string, op.allow_multiple, rel_path) {
+                Ok(applied) => {
+                    if i == 0 {
+                        start_line = applied.start_line;
+                        end_line = applied.end_line;
                     }
+                    tolerant_match |= applied.tolerant;
+                    modified = applied.content;
                 }
-
-                if matching_indices.len() == 1 || (matching_indices.len() > 1 && allow_multiple) {
-                    let mut current_lines: Vec<String> = content_lines.iter().map(|s| s.to_string()).collect();
-                    let raw_replacement: Vec<&str> = new_string.lines().collect();
-                    let old_base_indent = old_lines
-                        .iter()
-                        .find(|l| !l.trim().is_empty())
-                        .map(|l| l.len() - l.trim_start().len())
-                        .unwrap_or(0);
-                    // Apply in reverse order so earlier indices remain valid
-                    for &start_idx in matching_indices.iter().rev() {
-                        let end_idx = start_idx + old_trimmed.len();
-                        if end_idx <= current_lines.len() {
-                            let file_base_prefix: String = current_lines[start_idx..end_idx]
-                                .iter()
-                                .find(|l| !l.trim().is_empty())
-                                .map(|l| l.chars().take_while(|c| c.is_whitespace()).collect())
-                                .unwrap_or_default();
-                            let adjusted_replacement: Vec<String> = raw_replacement
-                                .iter()
-                                .map(|line| {
-                                    if line.trim().is_empty() {
-                                        String::new()
-                                    } else if old_base_indent == 0 && !file_base_prefix.is_empty() && !line.starts_with(&file_base_prefix) {
-                                        format!("{}{}", file_base_prefix, line)
-                                    } else {
-                                        (*line).to_string()
-                                    }
-                                })
-                                .collect();
-                            current_lines.splice(start_idx..end_idx, adjusted_replacement);
-                        }
-                    }
-                    let line_ending = if uniform_crlf { "\r\n" } else { "\n" };
-                    let mut res = current_lines.join(line_ending);
-                    if content.ends_with('\n') || content.ends_with("\r\n") {
-                        res.push_str(line_ending);
-                    }
-                    tolerant_match = true;
-                    let start_line = matching_indices[0] + 1;
-                    let replaced_lines = raw_replacement.len().max(1);
-                    let end_line = start_line + replaced_lines - 1;
-                    (res, start_line, end_line)
-                } else if matching_indices.len() > 1 && !allow_multiple {
-                    return Ok(ToolOutput::error(format!(
-                        "old_string matches {} different locations with trimmed whitespace. Provide more surrounding context lines.",
-                        matching_indices.len()
-                    )));
-                } else {
-                    // Intelligent diagnostic hint
-                    let first_non_empty = old_lines.iter().find(|l| !l.trim().is_empty()).map(|l| l.trim());
-                    let hint = if let Some(target) = first_non_empty {
-                        let candidates: Vec<usize> = content_lines
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, l)| l.trim() == target)
-                            .map(|(i, _)| i + 1)
-                            .take(3)
-                            .collect();
-                        if !candidates.is_empty() {
-                            format!(
-                                " Hint: Line(s) {:?} match the start of old_string, but surrounding lines or indentation differed.",
-                                candidates
-                            )
-                        } else {
-                            String::new()
-                        }
+                Err(msg) => {
+                    let prefix = if ops.len() > 1 {
+                        format!("Edit {}/{} failed; nothing was written: ", i + 1, ops.len())
                     } else {
                         String::new()
                     };
-
-                    return Ok(ToolOutput::error(format!(
-                        "Target old_string was not found in {}. Ensure exact whitespace and context match.{}",
-                        rel_path, hint
-                    )));
+                    return Ok(ToolOutput::error(format!("{prefix}{msg}")));
                 }
             }
-        };
+        }
 
         // Compare-and-swap: refuse to clobber a file that changed under us (an external editor or
         // another process may have written it between our read and this write).
@@ -1353,20 +1594,22 @@ impl Tool for EditTool {
         observe_file(&path);
 
         let preview = format_edit_preview(&content, &modified);
-        let lines_str = if start_line == end_line {
-            format!("line {}", start_line)
-        } else {
-            format!("lines {}-{}", start_line, end_line)
-        };
         let tolerance_note = if tolerant_match {
             " old_string only matched ignoring leading/trailing whitespace; check the indentation in the preview."
         } else {
             ""
         };
+        let scope = if ops.len() > 1 {
+            format!("{} edits", ops.len())
+        } else if start_line == end_line {
+            format!("line {}", start_line)
+        } else {
+            format!("lines {}-{}", start_line, end_line)
+        };
         let output_msg = if !preview.is_empty() {
             format!(
                 "Successfully edited {} ({}):{}\n{}",
-                rel_path, lines_str, tolerance_note, preview
+                rel_path, scope, tolerance_note, preview
             )
         } else {
             format!("Successfully edited {}.{}", rel_path, tolerance_note)
@@ -1434,40 +1677,63 @@ impl Tool for GlobTool {
             )));
         }
 
-        let glob_pattern = match glob::Pattern::new(pattern_str) {
-            Ok(g) => g,
+        let mut glob_set_builder = globset::GlobSetBuilder::new();
+        match globset::Glob::new(pattern_str) {
+            Ok(g) => {
+                glob_set_builder.add(g);
+            }
+            Err(e) => return Ok(ToolOutput::error(format!("Invalid glob pattern '{}': {}", pattern_str, e))),
+        }
+        // Basename patterns also match nested files, like the old file-name check did.
+        if !pattern_str.contains('/') {
+            if let Ok(nested) = globset::Glob::new(&format!("**/{}", pattern_str)) {
+                glob_set_builder.add(nested);
+            }
+        }
+        let glob_set = match glob_set_builder.build() {
+            Ok(s) => s,
             Err(e) => return Ok(ToolOutput::error(format!("Invalid glob pattern '{}': {}", pattern_str, e))),
         };
 
         let workspace_dir = context.workspace_dir.clone();
-        let matches = tokio::task::spawn_blocking(move || {
+        let (total, matches) = tokio::task::spawn_blocking(move || {
             let num_threads = std::thread::available_parallelism()
                 .map(|n| n.get().min(12))
                 .unwrap_or(4);
-            let collected_count = std::sync::atomic::AtomicUsize::new(0);
-            let matches_mutex: std::sync::Mutex<Vec<(String, Option<std::time::SystemTime>)>> =
+            let thread_totals: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicUsize>>> =
                 std::sync::Mutex::new(Vec::new());
+            let newest_mutex: std::sync::Mutex<NewestHeap> =
+                std::sync::Mutex::new(std::collections::BinaryHeap::new());
+            let root_prefix = dir_prefix(&root_dir);
+            let workspace_prefix = dir_prefix(&workspace_dir);
+            let (ancestor_rules, in_vcs_repo) = ancestor_ignore_capabilities(&root_dir);
 
             let walker = WalkBuilder::new(&root_dir)
                 .hidden(false)
                 .git_ignore(true)
+                .require_git(false)
+                // `.parents(true)` allocates per entry; pay it only when ancestors have rules.
+                .parents(ancestor_rules)
+                .git_global(in_vcs_repo)
+                .git_exclude(in_vcs_repo)
                 .threads(num_threads)
-                .filter_entry(|entry| {
-                    let name = entry.file_name().to_string_lossy();
-                    name != ".git"
-                })
+                .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
                 .build_parallel();
 
             walker.run(|| {
                 let root_dir = &root_dir;
                 let workspace_dir = &workspace_dir;
-                let glob_pattern = &glob_pattern;
-                let collected_count = &collected_count;
-                let matches_mutex = &matches_mutex;
+                let glob_set = &glob_set;
+                let thread_totals = &thread_totals;
+                let newest_mutex = &newest_mutex;
+                let root_prefix = &root_prefix;
+                let workspace_prefix = &workspace_prefix;
+                let same_root = root_dir == workspace_dir;
+                let thread_total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                if let Ok(mut guard) = thread_totals.lock() {
+                    guard.push(thread_total.clone());
+                }
                 Box::new(move |entry_res| {
-                    if collected_count.load(std::sync::atomic::Ordering::Relaxed) >= GLOB_COLLECT_LIMIT {
-                        return ignore::WalkState::Quit;
-                    }
                     let Ok(entry) = entry_res else {
                         return ignore::WalkState::Continue;
                     };
@@ -1475,45 +1741,56 @@ impl Tool for GlobTool {
                         return ignore::WalkState::Continue;
                     }
                     let path = entry.path();
-                    let rel_to_root = path.strip_prefix(root_dir).unwrap_or(path);
-                    let rel_root_str = rel_to_root.to_string_lossy();
-                    let display_rel = path
-                        .strip_prefix(workspace_dir)
-                        .unwrap_or(path)
-                        .to_string_lossy();
-                    let file_name = entry.file_name().to_string_lossy();
-                    if glob_pattern.matches(&rel_root_str)
-                        || glob_pattern.matches(&display_rel)
-                        || glob_pattern.matches(path.to_str().unwrap_or(""))
-                        || glob_pattern.matches(&file_name)
-                    {
-                        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
-                        let prev = collected_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if prev < GLOB_COLLECT_LIMIT {
-                            if let Ok(mut guard) = matches_mutex.lock() {
-                                guard.push((display_rel.into_owned(), mtime));
-                            }
-                        }
-                        if prev + 1 >= GLOB_COLLECT_LIMIT {
-                            return ignore::WalkState::Quit;
+                    let path_str = path.to_string_lossy();
+                    let rel_root = strip_dir_prefix(path, &path_str, root_dir, root_prefix);
+                    let matched = glob_set.is_match(rel_root.as_ref())
+                        || (!same_root && {
+                            let display_rel =
+                                strip_dir_prefix(path, &path_str, workspace_dir, workspace_prefix);
+                            glob_set.is_match(display_rel.as_ref())
+                        });
+                    if matched {
+                        let mtime = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        thread_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let display_rel = if same_root {
+                            rel_root.into_owned()
+                        } else {
+                            strip_dir_prefix(path, &path_str, workspace_dir, workspace_prefix).into_owned()
+                        };
+                        if let Ok(mut heap) = newest_mutex.lock() {
+                            keep_newest(&mut heap, (mtime, display_rel), GLOB_COLLECT_LIMIT);
                         }
                     }
                     ignore::WalkState::Continue
                 })
             });
 
-            let mut matches = matches_mutex.into_inner().unwrap_or_default();
+            let total: usize = thread_totals
+                .into_inner()
+                .unwrap_or_default()
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .sum();
+            let mut matches: Vec<(String, std::time::SystemTime)> = newest_mutex
+                .into_inner()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|std::cmp::Reverse((mtime, path))| (path, mtime))
+                .collect();
             // Most recently modified first: that is the part of a big result worth seeing.
             matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            matches
+            (total, matches)
         })
         .await?;
 
-        if matches.is_empty() {
+        if total == 0 || matches.is_empty() {
             return Ok(ToolOutput::success("No matching files found."));
         }
 
-        let total = matches.len();
         let shown: Vec<&str> = matches.iter().take(GLOB_SHOW_LIMIT).map(|(p, _)| p.as_str()).collect();
         if total <= GLOB_SHOW_LIMIT {
             return Ok(ToolOutput::success(format!(
@@ -1525,8 +1802,13 @@ impl Tool for GlobTool {
 
         let full_list: String = matches.iter().map(|(p, _)| format!("{}\n", p)).collect();
         let saved = save_full_listing(&full_list);
-        let capped = if total >= GLOB_COLLECT_LIMIT { "+" } else { "" };
         let tail = match saved {
+            Some(path) if total > matches.len() => format!(
+                "... {} more not shown; the {} newest are saved at {} (narrow the pattern or dir_path to reach the rest).",
+                total - GLOB_SHOW_LIMIT,
+                matches.len(),
+                path.display()
+            ),
             Some(path) => format!(
                 "... {} more not shown. The complete list is saved at {} (read it with read_file or grep it), or narrow the pattern.",
                 total - GLOB_SHOW_LIMIT,
@@ -1538,9 +1820,8 @@ impl Tool for GlobTool {
             ),
         };
         Ok(ToolOutput::success(format!(
-            "Found {}{} matching files; showing the {} newest:\n{}\n{}",
+            "Found {} matching files; showing the {} newest:\n{}\n{}",
             total,
-            capped,
             GLOB_SHOW_LIMIT,
             shown.join("\n"),
             tail
@@ -1550,8 +1831,60 @@ impl Tool for GlobTool {
 
 /// Matches `glob` shows to the model per call.
 const GLOB_SHOW_LIMIT: usize = 100;
-/// Matches `glob` collects before it stops walking the tree.
+/// Newest matches kept in memory; the total count is still exact.
 const GLOB_COLLECT_LIMIT: usize = 20_000;
+
+type NewestHeap = std::collections::BinaryHeap<std::cmp::Reverse<(std::time::SystemTime, String)>>;
+
+/// Keeps the `limit` newest entries, independent of walker thread order.
+fn keep_newest(heap: &mut NewestHeap, candidate: (std::time::SystemTime, String), limit: usize) {
+    if heap.len() < limit {
+        heap.push(std::cmp::Reverse(candidate));
+    } else if let Some(std::cmp::Reverse(smallest)) = heap.peek() {
+        if candidate > *smallest {
+            heap.pop();
+            heap.push(std::cmp::Reverse(candidate));
+        }
+    }
+}
+
+pub(crate) fn dir_prefix(dir: &Path) -> String {
+    let mut prefix = dir.to_string_lossy().into_owned();
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    prefix
+}
+
+/// Byte-prefix fast path for `path.strip_prefix(base)`; falls back to `Path::strip_prefix`.
+pub(crate) fn strip_dir_prefix<'a>(
+    path: &'a Path,
+    path_str: &'a str,
+    base: &Path,
+    base_prefix: &str,
+) -> std::borrow::Cow<'a, str> {
+    match path_str.strip_prefix(base_prefix) {
+        Some(rel) => std::borrow::Cow::Borrowed(rel),
+        None => path.strip_prefix(base).unwrap_or(path).to_string_lossy(),
+    }
+}
+
+/// `(ancestor_rules, in_vcs_repo)`: whether any directory above `root` has `.gitignore`/`.ignore`
+/// rules that `.parents(true)` would consult, and whether `root` sits inside a git/jj repository.
+pub(crate) fn ancestor_ignore_capabilities(root: &Path) -> (bool, bool) {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut in_repo = canonical.join(".git").exists() || canonical.join(".jj").exists();
+    let mut ancestor_rules = false;
+    for dir in canonical.ancestors().skip(1) {
+        if dir.join(".git").exists() || dir.join(".jj").exists() {
+            return (true, true);
+        }
+        if !ancestor_rules && (dir.join(".gitignore").is_file() || dir.join(".ignore").is_file()) {
+            ancestor_rules = true;
+        }
+    }
+    (ancestor_rules, in_repo)
+}
 
 /// Saves a listing too long for the context to a private spill file and returns where it is.
 fn save_full_listing(content: &str) -> Option<PathBuf> {
@@ -1637,6 +1970,10 @@ impl Tool for LsTool {
         });
 
         let total_count = entries.len();
+        let dir_count = entries.iter().filter(|e| e.0).count();
+        let file_count = total_count - dir_count;
+        let total_size: u64 = entries.iter().filter(|e| !e.0).map(|e| e.2).sum();
+        let hidden_count = entries.iter().filter(|e| e.1.starts_with('.')).count();
         if entries.len() > 150 {
             entries.truncate(150);
         }
@@ -1656,9 +1993,19 @@ impl Tool for LsTool {
             String::new()
         };
 
+        let mut summary = format!(
+            "{} subdirectories, {} files, {}",
+            dir_count,
+            file_count,
+            format_size(total_size)
+        );
+        if hidden_count > 0 {
+            summary.push_str(&format!(", {} hidden", hidden_count));
+        }
         let result = format!(
-            "Directory listing for {}:\n{}{}",
+            "Directory listing for {} ({}):\n{}{}",
             path.display(),
+            summary,
             if formatted_entries.is_empty() {
                 "(Directory is empty)".to_string()
             } else {
@@ -1682,6 +2029,59 @@ mod tests {
         }
         for path in ["/srv/docs/notes.ssh", "/srv/docs/guide.netrc.md", "/srv/app/.env.example", "/home/u/.aws/config"] {
             assert!(!is_sensitive_system_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn fast_sensitive_path_check_matches_the_slow_one() {
+        let cases = [
+            "/home/u/.ssh/id_rsa",
+            "/home/u/.SSH/id_rsa",
+            "/home/u/.gnupg/secring.gpg",
+            "/home/u/.corex/settings.json",
+            "/home/u/.deepseek/settings.json",
+            "/home/u/.npmrc",
+            "/home/u/.netrc",
+            "/home/u/.netrc.bak",
+            "/x/.git-credentials",
+            "/x/.git-credentials.bak",
+            "/x/.askpass_cred",
+            "/srv/app/.env",
+            "/srv/app/.env.local",
+            "/srv/app/.env.production",
+            "/srv/app/.env.example",
+            "/srv/app/.env.sample",
+            "/srv/app/.env.template",
+            "/home/u/.aws/credentials",
+            "/home/u/.aws/config",
+            "/home/u/.docker/config.json",
+            "/home/u/.kube/config",
+            "/etc/shadow",
+            "/ETC/SHADOW",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/ops",
+            "/mnt/etc/shadow",
+            "etc/shadow",
+            "/proc/self/environ",
+            "/proc/self/mem",
+            "/proc/self/cmdline",
+            "proc/self/environ",
+            "/srv/docs/notes.ssh",
+            "/srv/docs/guide.netrc.md",
+            "/home/u/project/src/main.rs",
+            "relative/.env",
+            "/x/./.aws/credentials",
+            "/",
+            "",
+        ];
+        for case in cases {
+            let path = Path::new(case);
+            assert_eq!(
+                is_sensitive_system_path_raw(path),
+                is_sensitive_system_path_slow(path),
+                "{case:?}"
+            );
         }
     }
 
@@ -2439,6 +2839,38 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
     }
 
+    #[tokio::test]
+    async fn glob_supports_brace_expansion_patterns() {
+        let (ws, ctx) = observed_ctx("glob_braces");
+        fs::create_dir_all(ws.join("src/pages")).unwrap();
+        fs::write(ws.join("package.json"), "{}").unwrap();
+        fs::write(ws.join("README.md"), "# hi").unwrap();
+        fs::write(ws.join("src/pages/index.astro"), "<html/>").unwrap();
+        fs::write(ws.join("src/app.ts"), "export {}").unwrap();
+        fs::write(ws.join("notes.txt"), "skip").unwrap();
+
+        let out = GlobTool
+            .execute(json!({ "pattern": "*.{json,md,ts}" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("package.json"), "{}", out.output);
+        assert!(out.output.contains("README.md"), "{}", out.output);
+        assert!(out.output.contains("src/app.ts"), "{}", out.output);
+        assert!(!out.output.contains("notes.txt"), "{}", out.output);
+
+        let nested = GlobTool
+            .execute(json!({ "pattern": "src/**/*.{astro,ts}" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!nested.is_error, "{}", nested.output);
+        assert!(nested.output.contains("src/pages/index.astro"), "{}", nested.output);
+        assert!(nested.output.contains("src/app.ts"), "{}", nested.output);
+        assert!(!nested.output.contains("package.json"), "{}", nested.output);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
     #[test]
     fn spilled_output_can_be_read_back_without_confirmation() {
         let (ws, ctx) = observed_ctx("spillread");
@@ -2488,6 +2920,132 @@ mod tests {
             "path-prefixed glob outside workspace must require confirmation"
         );
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn read_file_content_offset_resumes_a_truncated_range() {
+        let (ws, ctx) = observed_ctx("readoffset");
+        let body: String = (1..=250).map(|i| format!("{:0>4} {}\n", i, "y".repeat(600))).collect();
+        fs::write(ws.join("long.txt"), body).unwrap();
+
+        let first = ReadFileTool.execute(json!({ "file_path": "long.txt" }), &ctx).await.unwrap();
+        assert!(!first.is_error, "{}", first.output);
+        assert!(first.output.contains("Partial read"), "{}", first.output);
+        assert!(first.output.len() < READ_MAX_OUTPUT_BYTES + 2048, "{}", first.output.len());
+        let offset: usize = first
+            .output
+            .rsplit_once("content_offset=")
+            .and_then(|(_, rest)| rest.split(']').next())
+            .and_then(|n| n.trim().parse().ok())
+            .expect("truncation notice carries content_offset");
+        assert!(offset > 0);
+
+        let rest = ReadFileTool
+            .execute(json!({ "file_path": "long.txt", "content_offset": offset }), &ctx)
+            .await
+            .unwrap();
+        assert!(!rest.is_error, "{}", rest.output);
+        assert!(!rest.output.contains("Content truncated"), "{}", rest.output);
+        assert!(rest.output.contains(" 250 |"), "{}", rest.output);
+        assert!(rest.output.contains("End of the selected line range"), "{}", rest.output);
+
+        let past = ReadFileTool
+            .execute(json!({ "file_path": "long.txt", "content_offset": 10_000_000u64 }), &ctx)
+            .await
+            .unwrap();
+        assert!(past.is_error && past.output.contains("content_offset"), "{}", past.output);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn edit_applies_multiple_edits_atomically() {
+        let (ws, ctx) = observed_ctx("multiedit");
+        fs::write(ws.join("f.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        ReadFileTool.execute(json!({ "file_path": "f.txt" }), &ctx).await.unwrap();
+
+        let out = EditTool
+            .execute(
+                json!({
+                    "file_path": "f.txt",
+                    "edits": [
+                        { "old_string": "alpha", "new_string": "ALPHA" },
+                        { "target": "gamma", "replacement": "GAMMA" }
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("(2 edits)"), "{}", out.output);
+        assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "ALPHA\nbeta\nGAMMA\n");
+
+        let failed = EditTool
+            .execute(
+                json!({
+                    "file_path": "f.txt",
+                    "edits": [
+                        { "old_string": "beta", "new_string": "BETA" },
+                        { "old_string": "does-not-exist", "new_string": "x" }
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(failed.is_error && failed.output.contains("Edit 2/2 failed"), "{}", failed.output);
+        assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "ALPHA\nbeta\nGAMMA\n");
+
+        let both = EditTool
+            .execute(
+                json!({ "file_path": "f.txt", "old_string": "beta", "new_string": "B", "edits": [] }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(both.is_error, "{}", both.output);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn keep_newest_keeps_the_newest_entries_regardless_of_arrival_order() {
+        use std::time::{Duration, SystemTime};
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut heap = NewestHeap::new();
+        for (i, secs) in [5u64, 1, 9, 3, 7].into_iter().enumerate() {
+            keep_newest(&mut heap, (base + Duration::from_secs(secs), format!("f{i}")), 3);
+        }
+        let mut kept: Vec<(String, u64)> = heap
+            .into_iter()
+            .map(|std::cmp::Reverse((t, p))| (p, t.duration_since(base).unwrap().as_secs()))
+            .collect();
+        kept.sort_by(|a, b| b.1.cmp(&a.1));
+        assert_eq!(kept, vec![("f2".to_string(), 9), ("f4".to_string(), 7), ("f0".to_string(), 5)]);
+    }
+
+    #[tokio::test]
+    async fn glob_respects_gitignore_outside_a_git_repository() {
+        let (ws, ctx) = observed_ctx("glob_gitignore");
+        fs::write(ws.join(".gitignore"), "skip.txt\n").unwrap();
+        fs::write(ws.join("skip.txt"), "x").unwrap();
+        fs::write(ws.join("keep.txt"), "x").unwrap();
+        let out = GlobTool.execute(json!({ "pattern": "*.txt" }), &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("keep.txt"), "{}", out.output);
+        assert!(!out.output.contains("skip.txt"), "{}", out.output);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn list_directory_reports_subdirectory_and_file_counts() {
+        let (ws, ctx) = observed_ctx("lssummary");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("a.txt"), "12345").unwrap();
+        fs::write(ws.join(".hidden"), "xy").unwrap();
+        let out = LsTool.execute(json!({}), &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("(1 subdirectories, 2 files, 7 B, 1 hidden)"), "{}", out.output);
         let _ = fs::remove_dir_all(&ws);
     }
 }

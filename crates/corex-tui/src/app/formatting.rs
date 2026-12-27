@@ -196,6 +196,36 @@ pub fn extract_web_search_queries(args: &serde_json::Value) -> Vec<String> {
     queries
 }
 
+pub fn extract_web_search_image_label(args: &serde_json::Value) -> Option<String> {
+    if let Some(p) = args
+        .get("image_path")
+        .or_else(|| args.get("image").and_then(|i| i.get("path")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format_relative_path(p));
+    }
+    if let Some(u) = args
+        .get("image_url")
+        .or_else(|| args.get("image").and_then(|i| i.get("url")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(corex_core::truncate_ellipsis(u, 44));
+    }
+    let has_b64 = args
+        .get("image_base64")
+        .or_else(|| args.get("image").and_then(|i| i.get("base64")))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_b64 {
+        return Some("[inline image]".to_string());
+    }
+    None
+}
+
 /// Formats one or more `web_search` queries for display as `"q1" · "q2"`, keeping
 /// quotes balanced and appending `(+N)` when additional queries do not fit within `max_chars`.
 pub fn format_web_search_queries(queries: &[String], max_chars: usize, full: bool) -> String {
@@ -425,18 +455,7 @@ pub fn format_tool_call_summary(name: &str, raw_args: &str) -> String {
             format!("Editing file: {}", path)
         }
         "apply_patch" => {
-            // The diff names its own target, so a call without `file_path` still says which file it
-            // touches instead of echoing the whole patch.
-            let target = args_val.as_ref()
-                .and_then(|v| v.get("file_path").or_else(|| v.get("path")).and_then(|p| p.as_str()))
-                .map(str::to_string)
-                .or_else(|| {
-                    args_val.as_ref()
-                        .and_then(|v| v.get("patch").and_then(|p| p.as_str()))
-                        .and_then(patch_target)
-                })
-                .unwrap_or_else(|| "patch".to_string());
-            format!("Editing file: {}", target)
+            format!("Editing: {}", format_apply_patch_target(args_val.as_ref()))
         }
         "list_directory" | "list_dir" | "glob" | "ls" => {
             let path = args_val.as_ref()
@@ -445,12 +464,35 @@ pub fn format_tool_call_summary(name: &str, raw_args: &str) -> String {
             format!("Exploring directory: {}", path)
         }
         "web_search" | "google_web_search" => {
-            let display = args_val
+            let search_type = args_val
                 .as_ref()
-                .map(|v| format_web_search_queries(&extract_web_search_queries(v), 50, false))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| corex_core::truncate_ellipsis(raw_args, 50));
-            format!("Searching web: {}", display)
+                .and_then(|v| v.get("type").or_else(|| v.get("mode")).and_then(|t| t.as_str()))
+                .unwrap_or("text");
+            let img_src = args_val.as_ref().and_then(extract_web_search_image_label);
+            let queries = args_val
+                .as_ref()
+                .map(extract_web_search_queries)
+                .unwrap_or_default();
+            let q_disp = if !queries.is_empty() {
+                Some(format_web_search_queries(&queries, 50, false))
+            } else {
+                None
+            };
+            let is_img = search_type.eq_ignore_ascii_case("text_to_image")
+                || search_type.eq_ignore_ascii_case("image_to_image")
+                || img_src.is_some();
+            if is_img {
+                let detail = match (img_src, q_disp) {
+                    (Some(img), Some(q)) => format!("{} · {}", img, q),
+                    (Some(img), None) => img,
+                    (None, Some(q)) => q,
+                    (None, None) => "image".to_string(),
+                };
+                format!("Searching images: {}", detail)
+            } else {
+                let display = q_disp.unwrap_or_else(|| corex_core::truncate_ellipsis(raw_args, 50));
+                format!("Searching web: {}", display)
+            }
         }
         "web_fetch" => {
             let url = args_val.as_ref()
@@ -553,8 +595,12 @@ pub fn clean_tool_args(name: &str, raw_args: &str) -> String {
             match name {
                 "web_search" | "google_web_search" => {
                     let queries = extract_web_search_queries(val);
-                    if !queries.is_empty() {
-                        return format_web_search_queries(&queries, 60, false);
+                    let img_src = extract_web_search_image_label(val);
+                    match (img_src, !queries.is_empty()) {
+                        (Some(img), true) => return format!("{} · {}", img, format_web_search_queries(&queries, 44, false)),
+                        (Some(img), false) => return img,
+                        (None, true) => return format_web_search_queries(&queries, 60, false),
+                        (None, false) => {}
                     }
                 }
                 "ask_user" => {
@@ -651,29 +697,81 @@ pub fn clean_tool_args(name: &str, raw_args: &str) -> String {
     corex_core::truncate_ellipsis(raw_args, 60).to_string()
 }
 
-/// Target file of an `apply_patch` call.
-///
-/// Two spellings reach us: a unified diff names the file on its `---`/`+++` pair, while the
-/// `*** Begin Patch` envelope models write names it on its first `*** Update/Add/Delete File:` line.
-pub fn patch_target(patch: &str) -> Option<String> {
-    patch.lines().find_map(|line| {
-        let trimmed = line.trim_start();
-        for prefix in ["*** Update File:", "*** Add File:", "*** Delete File:"] {
-            if let Some(path) = trimmed.strip_prefix(prefix) {
-                let path = path.trim();
-                if !path.is_empty() {
-                    return Some(path.to_string());
+pub fn patch_targets(patch: &str) -> Vec<String> {
+    fn push_unique(targets: &mut Vec<String>, path: String) {
+        if !path.is_empty() && !targets.iter().any(|existing| existing == &path) {
+            targets.push(path);
+        }
+    }
+
+    let mut targets = Vec::new();
+    for row in patch_rows(patch) {
+        if let DiffRow::File(path) = row {
+            push_unique(&mut targets, path);
+        }
+    }
+
+    if targets.is_empty() {
+        for line in patch.lines() {
+            let trimmed = line.trim_start();
+            for prefix in ["*** Update File:", "*** Add File:", "*** Delete File:"] {
+                if let Some(path) = trimmed.strip_prefix(prefix) {
+                    let path = path.trim();
+                    if !path.is_empty() {
+                        push_unique(&mut targets, path.to_string());
+                    }
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("+++ ").or_else(|| trimmed.strip_prefix("--- ")) {
+                if let Some(path) = patch_path(rest) {
+                    push_unique(&mut targets, path);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+                if let Some((_, b_part)) = rest.rsplit_once(" b/") {
+                    if let Some(path) = patch_path(b_part) {
+                        push_unique(&mut targets, path);
+                    }
                 }
             }
         }
-        let rest = trimmed.strip_prefix("+++ ").or_else(|| trimmed.strip_prefix("--- "))?;
-        let path = rest.split('\t').next().unwrap_or("").trim();
-        if path.is_empty() || path == "/dev/null" {
-            return None;
-        }
-        let path = path.strip_prefix("b/").or_else(|| path.strip_prefix("a/")).unwrap_or(path);
-        Some(path.to_string())
-    })
+    }
+
+    targets
+}
+
+pub fn patch_target(patch: &str) -> Option<String> {
+    patch_targets(patch).into_iter().next()
+}
+
+pub fn format_apply_patch_target(args_val: Option<&serde_json::Value>) -> String {
+    let targets = args_val
+        .and_then(|v| {
+            v.get("patch")
+                .or_else(|| v.get("input"))
+                .or_else(|| v.get("diff"))
+                .and_then(|p| p.as_str())
+        })
+        .map(patch_targets)
+        .unwrap_or_default();
+    if targets.len() > 1 {
+        return format!("{} files ({}, …)", targets.len(), format_relative_path(&targets[0]));
+    }
+    if let Some(single) = targets.into_iter().next() {
+        return format_relative_path(&single);
+    }
+    if let Some(path) = args_val
+        .and_then(|v| {
+            v.get("file_path")
+                .or_else(|| v.get("path"))
+                .or_else(|| v.get("file"))
+                .and_then(|p| p.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format_relative_path(path);
+    }
+    "patch".to_string()
 }
 
 /// One row of an edit's diff as the conversation draws it.
@@ -732,7 +830,9 @@ pub(crate) fn patch_rows(patch: &str) -> Vec<DiffRow> {
     let mut rows = Vec::new();
     let mut pre_image: Option<String> = None;
     let mut in_hunks = false;
-    for line in patch.lines() {
+    let lines: Vec<&str> = patch.lines().collect();
+    for (idx, &raw_line) in lines.iter().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim_start();
         if trimmed.starts_with("*** Begin Patch") || trimmed.starts_with("*** End Patch") {
             continue;
@@ -752,6 +852,17 @@ pub(crate) fn patch_rows(patch: &str) -> Vec<DiffRow> {
             pre_image = None;
             in_hunks = false;
             continue;
+        }
+        if in_hunks && line.starts_with("--- ") {
+            let next_is_plus = lines
+                .get(idx + 1)
+                .is_some_and(|n| n.trim_end_matches('\r').starts_with("+++ "));
+            let after_is_hunk = lines
+                .get(idx + 2)
+                .is_some_and(|a| a.trim_end_matches('\r').starts_with("@@"));
+            if next_is_plus && after_is_hunk {
+                in_hunks = false;
+            }
         }
         if !in_hunks {
             if let Some(rest) = line.strip_prefix("--- ") {
@@ -906,20 +1017,23 @@ pub fn format_tool_call_spans(name: &str, raw_args: &str, theme: &Theme, full: b
                 Span::styled(rel, Style::default().fg(theme.gray)),
             ]
         }
-        "edit" | "apply_patch" => {
+        "edit" => {
             let path = args_val.as_ref()
                 .and_then(|v| v.get("file_path").or_else(|| v.get("path")).and_then(|p| p.as_str()))
-                .map(str::to_string)
-                .or_else(|| {
-                    args_val.as_ref()
-                        .and_then(|v| v.get("patch").and_then(|p| p.as_str()))
-                        .and_then(patch_target)
-                })
-                .unwrap_or_else(|| "patch".to_string());
-            let rel = format_relative_path(&path);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file");
+            let rel = format_relative_path(path);
             vec![
                 Span::styled("edit ", Style::default().fg(theme.accent_green).add_modifier(Modifier::BOLD)),
                 Span::styled(rel, Style::default().fg(theme.gray)),
+            ]
+        }
+        "apply_patch" => {
+            let display = format_apply_patch_target(args_val.as_ref());
+            vec![
+                Span::styled("edit ", Style::default().fg(theme.accent_green).add_modifier(Modifier::BOLD)),
+                Span::styled(display, Style::default().fg(theme.gray)),
             ]
         }
         "list_directory" | "ls" => {
@@ -945,17 +1059,37 @@ pub fn format_tool_call_spans(name: &str, raw_args: &str, theme: &Theme, full: b
             ]
         }
         "web_search" | "google_web_search" => {
+            let search_type = args_val
+                .as_ref()
+                .and_then(|v| v.get("type").or_else(|| v.get("mode")).and_then(|t| t.as_str()))
+                .unwrap_or("text");
+            let img_src = args_val.as_ref().and_then(extract_web_search_image_label);
             let queries = args_val
                 .as_ref()
                 .map(extract_web_search_queries)
                 .unwrap_or_default();
-            let display = if !queries.is_empty() {
-                format_web_search_queries(&queries, 72, full)
+            let is_img = search_type.eq_ignore_ascii_case("text_to_image")
+                || search_type.eq_ignore_ascii_case("image_to_image")
+                || img_src.is_some();
+            let q_disp = if !queries.is_empty() {
+                Some(format_web_search_queries(&queries, 72, full))
             } else {
-                format!("\"{}\"", corex_core::truncate_ellipsis(raw_args, 60))
+                None
+            };
+            let (verb, display) = if is_img {
+                let d = match (img_src, q_disp) {
+                    (Some(img), Some(q)) => format!("{} · {}", img, q),
+                    (Some(img), None) => img,
+                    (None, Some(q)) => q,
+                    (None, None) => "image".to_string(),
+                };
+                ("img ", d)
+            } else {
+                let d = q_disp.unwrap_or_else(|| format!("\"{}\"", corex_core::truncate_ellipsis(raw_args, 60)));
+                ("web ", d)
             };
             vec![
-                Span::styled("web ", Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(verb, Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
                 Span::styled(display, Style::default().fg(theme.gray)),
             ]
         }
@@ -1597,6 +1731,25 @@ mod tests {
 
         let summary = format_tool_call_summary("web_search", parallel);
         assert_eq!(summary, "Searching web: \"sluisr deepseek cli\" · \"sluisr github corex\"");
+
+        let img_text = r#"{"type":"text_to_image","query":"DeepSeek V4 poster"}"#;
+        let img_spans: String = format_tool_call_spans("web_search", img_text, &theme, false)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(img_spans, "img \"DeepSeek V4 poster\"");
+        assert_eq!(
+            format_tool_call_summary("web_search", img_text),
+            "Searching images: \"DeepSeek V4 poster\""
+        );
+
+        let img_b64 = r#"{"type":"image_to_image","image_base64":"iVBORw0KGgo=","query":"same style"}"#;
+        let img_b64_spans: String = format_tool_call_spans("web_search", img_b64, &theme, false)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(img_b64_spans, "img [inline image] · \"same style\"");
+        assert!(!img_b64_spans.contains("iVBORw0KGgo"));
     }
 
     #[test]

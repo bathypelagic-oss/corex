@@ -60,8 +60,8 @@ impl Tool for ReadManyFilesTool {
         let mut includes = Vec::new();
         for val in include_vals {
             if let Some(s) = val.as_str() {
-                if let Ok(p) = glob::Pattern::new(s) {
-                    includes.push(p);
+                if let Ok(g) = globset::Glob::new(s) {
+                    includes.push(g.compile_matcher());
                 }
             }
         }
@@ -70,8 +70,8 @@ impl Tool for ReadManyFilesTool {
         if let Some(arr) = exclude_vals {
             for val in arr {
                 if let Some(s) = val.as_str() {
-                    if let Ok(p) = glob::Pattern::new(s) {
-                        excludes.push(p);
+                    if let Ok(g) = globset::Glob::new(s) {
+                        excludes.push(g.compile_matcher());
                     }
                 }
             }
@@ -80,8 +80,8 @@ impl Tool for ReadManyFilesTool {
         if use_default_excludes {
             let defaults = &["**/node_modules/**", "**/target/**", "**/.git/**", "**/.cargo/**", "**/build/**", "**/dist/**"];
             for d in defaults {
-                if let Ok(p) = glob::Pattern::new(d) {
-                    excludes.push(p);
+                if let Ok(g) = globset::Glob::new(d) {
+                    excludes.push(g.compile_matcher());
                 }
             }
         }
@@ -112,7 +112,7 @@ impl Tool for ReadManyFilesTool {
 
                         let mut matched = false;
                         for inc in &includes {
-                            if inc.matches(&rel_str) || inc.matches(path.to_str().unwrap_or("")) {
+                            if inc.is_match(rel_str.as_ref()) || inc.is_match(path) {
                                 matched = true;
                                 break;
                             }
@@ -121,7 +121,7 @@ impl Tool for ReadManyFilesTool {
                         if matched {
                             let mut excluded = false;
                             for exc in &excludes {
-                                if exc.matches(&rel_str) || exc.matches(path.to_str().unwrap_or("")) {
+                                if exc.is_match(rel_str.as_ref()) || exc.is_match(path) {
                                     excluded = true;
                                     break;
                                 }
@@ -1093,6 +1093,35 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&data);
         assert!(out.output.contains("SHARED_DATA"), "{}", out.output);
+    }
+
+    #[tokio::test]
+    async fn read_many_files_supports_brace_expansion() {
+        let ws = std::env::temp_dir().join(format!("corex_rmf_braces_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("package.json"), "PKG_JSON").unwrap();
+        fs::write(ws.join("src/app.ts"), "APP_TS").unwrap();
+        fs::write(ws.join("src/skip.css"), "SKIP_CSS").unwrap();
+
+        let ctx = ToolContext {
+            workspace_dir: ws.clone(),
+            yolo_mode: false,
+            yolo_all: false,
+            sudo_password: None,
+            allowed_commands: vec![],
+            extra_dirs: vec![],
+        };
+        let out = ReadManyFilesTool
+            .execute(json!({"include": ["*.{json,ts}"], "exclude": ["*.{css,md}"]}), &ctx)
+            .await
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&ws);
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("PKG_JSON"), "{}", out.output);
+        assert!(out.output.contains("APP_TS"), "{}", out.output);
+        assert!(!out.output.contains("SKIP_CSS"), "{}", out.output);
     }
 
     #[cfg(unix)]

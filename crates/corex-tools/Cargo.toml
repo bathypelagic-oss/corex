@@ -23,6 +23,7 @@ diffy = { workspace = true }
 ignore = { workspace = true }
 regex = { workspace = true }
 glob = { workspace = true }
+globset = { workspace = true }
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

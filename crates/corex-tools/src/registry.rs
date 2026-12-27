@@ -280,18 +280,32 @@ impl ToolRegistry {
         if let Err(blocked) = crate::hooks::run_pre_tool_hooks(&hooks, tool.name(), &args, &context.workspace_dir).await {
             return Ok(ToolOutput::error(blocked));
         }
-        let edited = edited_file(tool.name(), &args, context);
+        let edited = edited_files(tool.name(), &args, context);
         // Edits to the same file run one at a time here, so each records the state the previous
         // one left instead of all of them claiming the original as their "before".
-        let _turn = match &edited {
-            Some(path) => Some(edit_lock(path).lock_owned().await),
-            None => None,
-        };
-        let before = edited.as_deref().and_then(corex_core::file_history::snapshot);
+        let mut lock_keys: Vec<std::path::PathBuf> = edited
+            .iter()
+            .map(|p| corex_core::normalize_lock_key(p))
+            .collect();
+        lock_keys.sort();
+        lock_keys.dedup();
+        let mut _turns = Vec::with_capacity(lock_keys.len());
+        for key in &lock_keys {
+            _turns.push(edit_lock(key).lock_owned().await);
+        }
+        let snapshots: Vec<(std::path::PathBuf, Option<Option<String>>)> = edited
+            .into_iter()
+            .map(|path| {
+                let before = corex_core::file_history::snapshot(&path);
+                (path, before)
+            })
+            .collect();
         let mut result = tool.execute(args.clone(), context).await;
-        if let (Some(path), Some(before)) = (edited, before) {
-            if let Some(after) = corex_core::file_history::snapshot(&path) {
-                corex_core::file_history::record(path, before, after);
+        for (path, before) in snapshots {
+            if let Some(before) = before {
+                if let Some(after) = corex_core::file_history::snapshot(&path) {
+                    corex_core::file_history::record(path, before, after);
+                }
             }
         }
         if let Ok(ref mut out) = result {
@@ -311,12 +325,12 @@ impl ToolRegistry {
     }
 }
 
-/// The file a file-editing tool call will change, so `/rewind` can undo it.
+/// The files a file-editing tool call will change, so `/rewind` can undo them.
 /// One async mutex per edited path, shared by every registry in the process.
 fn edit_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
         std::sync::OnceLock::new();
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = corex_core::normalize_lock_key(path);
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if locks.len() > 256 {
         locks.retain(|_, v| Arc::strong_count(v) > 1);
@@ -324,18 +338,48 @@ fn edit_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(canonical).or_default().clone()
 }
 
-fn edited_file(tool: &str, args: &serde_json::Value, context: &ToolContext) -> Option<std::path::PathBuf> {
-    let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::to_string);
-    let raw = match tool {
-        "write_file" | "edit" => crate::fs_tools::file_path_arg(args).map(str::to_string),
-        "apply_patch" => ["patch", "input", "diff"]
-            .iter()
-            .find_map(|k| arg(k))
-            .and_then(|patch| ApplyPatchTool::extract_file_path(&patch))
-            .or_else(|| arg("file_path").or_else(|| arg("path")).or_else(|| arg("file"))),
-        _ => None,
-    }?;
-    Some(crate::fs_tools::resolve_path(&context.workspace_dir, &raw))
+fn edited_files(tool: &str, args: &serde_json::Value, context: &ToolContext) -> Vec<std::path::PathBuf> {
+    let arg = |key: &str| {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let raw_paths: Vec<String> = match tool {
+        "write_file" | "edit" => crate::fs_tools::file_path_arg(args)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        "apply_patch" => {
+            let from_patch = ["patch", "input", "diff"]
+                .iter()
+                .find_map(|k| arg(k))
+                .map(|patch| ApplyPatchTool::extract_file_paths(&patch))
+                .unwrap_or_default();
+            if !from_patch.is_empty() {
+                from_patch
+            } else {
+                arg("file_path")
+                    .or_else(|| arg("path"))
+                    .or_else(|| arg("file"))
+                    .map(|p| vec![p])
+                    .unwrap_or_default()
+            }
+        }
+        _ => Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let path = crate::fs_tools::resolve_path(&context.workspace_dir, &raw);
+        let key = corex_core::normalize_lock_key(&path);
+        if seen.insert(key) {
+            resolved.push(path);
+        }
+    }
+    resolved
 }
 
 impl Default for ToolRegistry {
@@ -524,6 +568,56 @@ mod tests {
 
         assert!(reg.get("edit_file").is_some());
         assert_eq!(reg.get("edit_file").unwrap().name(), "edit");
+    }
+
+    #[tokio::test]
+    async fn multi_file_apply_patch_records_all_files_for_rewind() {
+        let _history = HISTORY.lock().await;
+        let ws = std::env::temp_dir().join(format!("corex_registry_multi_patch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let a = ws.join("a.txt");
+        let b = ws.join("b.txt");
+        let c = ws.join("c.txt");
+        std::fs::write(&a, "old a\n").unwrap();
+        std::fs::write(&c, "old c\n").unwrap();
+        crate::fs_tools::observe_file(&a);
+        crate::fs_tools::observe_file(&c);
+
+        let ctx = ToolContext {
+            workspace_dir: ws.clone(),
+            yolo_mode: true,
+            yolo_all: false,
+            sudo_password: None,
+            allowed_commands: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+        let reg = ToolRegistry::new();
+        let _ = corex_core::file_history::drain(0);
+
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-old a\n+new a\n*** Add File: b.txt\n+fresh b\n*** Delete File: c.txt\n*** End Patch\n";
+        let out = reg
+            .execute("apply_patch", serde_json::json!({"patch": patch, "file_path": "."}), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "fresh b\n");
+        assert!(!c.exists());
+
+        let edits: Vec<_> = corex_core::file_history::drain(3)
+            .into_iter()
+            .filter(|e| e.path.starts_with(&ws))
+            .collect();
+        assert_eq!(edits.len(), 3, "every touched file must be snapshotted for /rewind: {edits:#?}");
+
+        let warnings = corex_core::file_history::revert(&edits);
+        assert!(warnings.is_empty(), "rewind must revert all 3 files cleanly: {warnings:?}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "old a\n");
+        assert!(!b.exists());
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "old c\n");
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
 

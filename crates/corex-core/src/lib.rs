@@ -71,7 +71,7 @@ pub use config::{
     ViewPreset, WheelAcceleration, WindowSource, YoloMode, DEFAULT_LOG_PREVIEW_LINES,
     DEFAULT_MAX_TURNS_PER_PROMPT,
 };
-pub use file_lock::lock_path;
+pub use file_lock::{lock_path, lock_paths, normalize_lock_key};
 pub use forensic::ForensicLogger;
 pub use history::HistoryStore;
 pub use json_repair::parse_lenient_json;

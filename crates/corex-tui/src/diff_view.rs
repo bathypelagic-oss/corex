@@ -7,7 +7,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::formatting::{
     extract_tool_allow_rules, format_relative_path, format_tool_call_spans,
-    format_web_search_queries, hunk_label, patch_rows, patch_target, split_spans_at_newlines,
+    format_web_search_queries, hunk_label, patch_rows, patch_target, patch_targets, split_spans_at_newlines,
     DiffRow,
 };
 use crate::app::state::PendingToolBatch;
@@ -455,16 +455,18 @@ pub fn build_tool_approval_preview_lines(
                 if let Some(target) = serde_json::from_str::<serde_json::Value>(raw_args)
                     .ok()
                     .and_then(|v| {
-                        v.get("file_path")
-                            .or_else(|| v.get("path"))
+                        v.get("patch")
+                            .or_else(|| v.get("input"))
+                            .or_else(|| v.get("diff"))
                             .and_then(|p| p.as_str())
-                            .map(str::to_string)
+                            .and_then(patch_target)
                             .or_else(|| {
-                                v.get("patch")
-                                    .or_else(|| v.get("input"))
-                                    .or_else(|| v.get("diff"))
+                                v.get("file_path")
+                                    .or_else(|| v.get("path"))
                                     .and_then(|p| p.as_str())
-                                    .and_then(patch_target)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
                             })
                     })
                 {
@@ -1170,13 +1172,165 @@ fn extract_streaming_json_string_array(raw_args: &str, key: &str) -> Vec<String>
     items
 }
 
-fn preview_fallback_arg(raw_args: &str) -> String {
+fn lerp_color(from: Color, to: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    match (from, to) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => Color::Rgb(
+            (r1 as f32 + (r2 as f32 - r1 as f32) * t).round() as u8,
+            (g1 as f32 + (g2 as f32 - g1 as f32) * t).round() as u8,
+            (b1 as f32 + (b2 as f32 - b1 as f32) * t).round() as u8,
+        ),
+        _ => {
+            if t >= 0.5 {
+                to
+            } else {
+                from
+            }
+        }
+    }
+}
+
+fn extract_streaming_json_multiline(
+    raw_args: &str,
+    keys: &[&str],
+    scan_limit: usize,
+    max_out_bytes: usize,
+) -> Option<String> {
+    let trimmed = raw_args.trim();
+    if trimmed.len() <= scan_limit && trimmed.ends_with('}') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            for &k in keys {
+                if let Some(s) = v.get(k).and_then(|val| val.as_str()) {
+                    return Some(corex_core::types::safe_truncate_str(s, max_out_bytes).to_string());
+                }
+            }
+        }
+    }
+    let window = corex_core::types::safe_truncate_str(trimmed, scan_limit);
+    for &k in keys {
+        let pat = format!("\"{}\"", k);
+        let Some(pos) = window.find(&pat) else { continue };
+        let after_key = window[pos + pat.len()..].trim_start();
+        let Some(after_colon) = after_key.strip_prefix(':') else { continue };
+        let Some(after_quote) = after_colon.trim_start().strip_prefix('"') else { continue };
+        let mut out = String::new();
+        let mut chars = after_quote.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => {}
+                    Some('t') => out.push('\t'),
+                    Some(esc) => out.push(esc),
+                    None => break,
+                },
+                other => out.push(other),
+            }
+            if out.len() >= max_out_bytes {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn extract_streaming_patch_targets(raw_args: &str) -> Vec<String> {
+    if let Some(decoded) = extract_streaming_json_multiline(raw_args, &["patch", "input", "diff"], 8192, 4096) {
+        let targets = patch_targets(&decoded);
+        if !targets.is_empty() {
+            return targets;
+        }
+    }
+    let head_slice = corex_core::types::safe_truncate_str(raw_args, 4096);
+    patch_targets(head_slice)
+}
+
+fn extract_streaming_json_field_anywhere(raw_args: &str, keys: &[&str]) -> Option<String> {
+    if let Some(found) = extract_streaming_json_field(raw_args, keys) {
+        return Some(found);
+    }
+    let trimmed = raw_args.trim();
+    if trimmed.len() > 2048 {
+        let mut start = trimmed.len().saturating_sub(2048);
+        while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        return extract_streaming_json_field(&trimmed[start..], keys);
+    }
+    None
+}
+
+fn count_streaming_edit_deltas(tool_name: &str, raw_args: &str) -> (usize, usize) {
+    match tool_name {
+        "apply_patch" => {
+            let Some(patch) = extract_streaming_json_multiline(raw_args, &["patch", "input", "diff"], 65_536, 65_536) else {
+                return (0, 0);
+            };
+            let mut adds = 0usize;
+            let mut dels = 0usize;
+            for line in patch.lines() {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    adds += 1;
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    dels += 1;
+                }
+            }
+            (adds, dels)
+        }
+        "edit" | "edit_file" | "replace" => {
+            let count_lines = |keys: &[&str]| -> usize {
+                extract_streaming_json_multiline(raw_args, keys, 65_536, 65_536)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.lines().count().max(1))
+                    .unwrap_or(0)
+            };
+            let adds = count_lines(&["new_string", "new_text", "replacement"]);
+            let dels = count_lines(&["old_string", "old_text", "target"]);
+            (adds, dels)
+        }
+        "write_file" => {
+            let adds = extract_streaming_json_multiline(raw_args, &["content", "contents"], 65_536, 65_536)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.lines().count().max(1))
+                .unwrap_or(0);
+            (adds, 0)
+        }
+        _ => (0, 0),
+    }
+}
+
+fn format_streaming_kb(bytes: usize) -> String {
+    let kb = (bytes as f64 / 1024.0).max(0.1);
+    format!("{:.1} KB", kb)
+}
+
+fn filled_telemetry_bars(bytes: usize) -> usize {
+    match bytes {
+        0..=255 => 1,
+        256..=767 => 2,
+        768..=1535 => 3,
+        1536..=3071 => 4,
+        3072..=6143 => 5,
+        _ => 6,
+    }
+}
+
+fn preview_fallback_arg(raw_args: &str) -> Option<String> {
     let trimmed = raw_args.trim();
     if trimmed.is_empty() || trimmed == "{" {
-        return "...".to_string();
+        return None;
     }
     let head = corex_core::types::safe_truncate_str(trimmed, 240);
-    head.lines().next().unwrap_or(head).to_string()
+    let first = head.lines().next().unwrap_or(head).trim();
+    if first.is_empty() || first == "{" {
+        None
+    } else {
+        Some(first.to_string())
+    }
 }
 
 /// Live preview of tool calls while the model is still streaming their JSON arguments.
@@ -1188,7 +1342,7 @@ pub fn build_streaming_tool_preview_lines(
     max_width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let avail_width = max_width.saturating_sub(4).max(16);
+    let avail_width = max_width.saturating_sub(2).max(16);
 
     let mut result = Vec::new();
     for (idx, call) in calls.iter().enumerate() {
@@ -1197,19 +1351,41 @@ pub fn build_streaming_tool_preview_lines(
         let raw_args = &call.function.arguments;
 
         if tool_name.is_empty() {
-            let phase = (elapsed_secs * 2.0 - idx as f32 * 0.25).rem_euclid(1.0);
-            let dot_col = if phase < 0.5 { theme.accent_cyan } else { theme.muted };
-            result.push(Line::from(vec![
-                Span::styled("  · ", Style::default().fg(dot_col)),
-                Span::styled("preparing…", Style::default().fg(theme.muted)),
-            ]));
+            const TICKS: usize = 6;
+            let head = (elapsed_secs * 10.0 - idx as f32 * 0.5).rem_euclid(TICKS as f32);
+            let mut spans = vec![Span::raw("  ")];
+            for i in 0..TICKS {
+                let d = i as f32 - head;
+                let g = (-(d * d) / 2.2).exp();
+                spans.push(Span::styled("▪", Style::default().fg(lerp_color(theme.rule, theme.accent_cyan, g))));
+            }
+            spans.push(Span::styled("  preparing", Style::default().fg(theme.muted)));
+            result.push(Line::from(spans));
             continue;
         }
 
-        let (verb, verb_color, arg_text, arg_color) = match tool_name {
+        let is_edit_like = matches!(
+            tool_name,
+            "edit" | "edit_file" | "replace" | "apply_patch" | "write_file"
+        );
+        let is_path_arg = matches!(
+            tool_name,
+            "read_file"
+                | "read_image"
+                | "read_document"
+                | "write_file"
+                | "edit"
+                | "edit_file"
+                | "replace"
+                | "apply_patch"
+                | "list_directory"
+                | "ls"
+                | "diagnostics"
+        );
+
+        let (verb, verb_color, arg_opt, arg_color): (String, Color, Option<String>, Color) = match tool_name {
             "run_shell_command" | "shell" | "run_command" | "execute_command" | "bash" => {
-                let cmd = extract_streaming_json_field(raw_args, &["command", "cmd", "CommandLine"])
-                    .unwrap_or_else(|| "…".to_string());
+                let cmd = extract_streaming_json_field(raw_args, &["command", "cmd", "CommandLine"]);
                 ("$ ".to_string(), theme.accent_yellow, cmd, theme.text_strong)
             }
             "fleet_run_command" | "fleet_broadcast_command" => {
@@ -1222,68 +1398,92 @@ pub fn build_streaming_tool_preview_lines(
                             "remote".to_string()
                         }
                     });
-                let cmd = extract_streaming_json_field(raw_args, &["command"])
-                    .unwrap_or_else(|| "…".to_string());
+                let cmd = extract_streaming_json_field(raw_args, &["command"]);
                 (format!("@{node} $ "), theme.accent_yellow, cmd, theme.text_strong)
             }
             "read_file" => {
                 let path = extract_streaming_json_field(raw_args, &["file_path", "path"])
-                    .map(|p| format_relative_path(&p))
-                    .unwrap_or_else(|| "…".to_string());
+                    .map(|p| format_relative_path(&p));
                 ("read ".to_string(), theme.accent_blue, path, theme.gray)
             }
             "read_image" => {
                 let path = extract_streaming_json_field(raw_args, &["file_path", "path"])
-                    .map(|p| format_relative_path(&p))
-                    .unwrap_or_else(|| "…".to_string());
+                    .map(|p| format_relative_path(&p));
                 ("image ".to_string(), theme.accent_blue, path, theme.gray)
             }
             "read_document" => {
                 let path = extract_streaming_json_field(raw_args, &["file_path", "path"])
-                    .map(|p| format_relative_path(&p))
-                    .unwrap_or_else(|| "…".to_string());
+                    .map(|p| format_relative_path(&p));
                 ("doc ".to_string(), theme.accent_blue, path, theme.gray)
             }
             "read_many_files" => {
                 let paths = extract_streaming_json_string_array(raw_args, "paths");
                 let display = if paths.is_empty() {
-                    "…".to_string()
+                    None
                 } else if paths.len() == 1 {
-                    format_relative_path(&paths[0])
+                    Some(format_relative_path(&paths[0]))
                 } else {
-                    format!("{} files ({}, …)", paths.len(), format_relative_path(&paths[0]))
+                    Some(format!("{} files ({}, …)", paths.len(), format_relative_path(&paths[0])))
                 };
                 ("read ".to_string(), theme.accent_blue, display, theme.gray)
             }
             "write_file" => {
-                let path = extract_streaming_json_field(raw_args, &["file_path", "path"])
-                    .map(|p| format_relative_path(&p))
-                    .unwrap_or_else(|| "…".to_string());
+                let path = extract_streaming_json_field_anywhere(raw_args, &["file_path", "path"])
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| format_relative_path(&p));
                 ("write ".to_string(), theme.accent_green, path, theme.gray)
             }
-            "edit" | "edit_file" | "replace" | "apply_patch" => {
-                let head_slice = corex_core::types::safe_truncate_str(raw_args, 2048);
-                let path = extract_streaming_json_field(raw_args, &["file_path", "path"])
-                    .or_else(|| patch_target(head_slice))
-                    .map(|p| format_relative_path(&p))
-                    .unwrap_or_else(|| "…".to_string());
+            "edit" | "edit_file" | "replace" => {
+                let path = extract_streaming_json_field_anywhere(raw_args, &["file_path", "path"])
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| format_relative_path(&p));
                 ("edit ".to_string(), theme.accent_green, path, theme.gray)
+            }
+            "apply_patch" => {
+                let targets = extract_streaming_patch_targets(raw_args);
+                let display = if targets.len() > 1 {
+                    Some(format!("{} files ({}, …)", targets.len(), format_relative_path(&targets[0])))
+                } else if let Some(first) = targets.into_iter().next() {
+                    Some(format_relative_path(&first))
+                } else {
+                    extract_streaming_json_field_anywhere(raw_args, &["file_path", "path"])
+                        .filter(|p| !p.trim().is_empty())
+                        .map(|p| format_relative_path(&p))
+                };
+                ("edit ".to_string(), theme.accent_green, display, theme.gray)
             }
             "list_directory" | "ls" => {
                 let path = extract_streaming_json_field(raw_args, &["path", "dir_path"])
-                    .unwrap_or_else(|| ".".to_string());
-                let mut rel = format_relative_path(&path);
-                if !rel.ends_with('/') && rel != "." {
-                    rel.push('/');
-                }
-                ("ls ".to_string(), theme.accent_blue, rel, theme.gray)
+                    .map(|p| {
+                        let mut rel = format_relative_path(&p);
+                        if !rel.ends_with('/') && rel != "." {
+                            rel.push('/');
+                        }
+                        rel
+                    });
+                ("ls ".to_string(), theme.accent_blue, path, theme.gray)
             }
             "glob" => {
-                let pat = extract_streaming_json_field(raw_args, &["pattern"])
-                    .unwrap_or_else(|| "…".to_string());
+                let pat = extract_streaming_json_field(raw_args, &["pattern"]);
                 ("glob ".to_string(), theme.accent_blue, pat, theme.gray)
             }
             "web_search" | "google_web_search" => {
+                let stype = extract_streaming_json_field(raw_args, &["type", "mode"]).unwrap_or_default();
+                let img_label = extract_streaming_json_field(raw_args, &["image_path"])
+                    .map(|p| format_relative_path(&p))
+                    .or_else(|| {
+                        extract_streaming_json_field(raw_args, &["image_url", "url"])
+                            .filter(|_| raw_args.contains("image_url") || raw_args.contains("\"image\""))
+                            .map(|u| corex_core::truncate_ellipsis(&u, 40))
+                    })
+                    .or_else(|| {
+                        (raw_args.contains("\"image_base64\"") || raw_args.contains("\"base64\""))
+                            .then(|| "[inline image]".to_string())
+                    });
+                let is_img = stype.eq_ignore_ascii_case("text_to_image")
+                    || stype.eq_ignore_ascii_case("image_to_image")
+                    || img_label.is_some();
+
                 let mut queries = Vec::new();
                 if let Some(q) = extract_streaming_json_field(raw_args, &["query"]) {
                     let q = q.trim();
@@ -1296,16 +1496,18 @@ pub fn build_streaming_tool_preview_lines(
                         queries.push(q);
                     }
                 }
-                let display = if !queries.is_empty() {
-                    format_web_search_queries(&queries, 80, false)
-                } else {
-                    "...".to_string()
+                let q_disp = (!queries.is_empty()).then(|| format_web_search_queries(&queries, 80, false));
+                let display = match (img_label, q_disp) {
+                    (Some(img), Some(q)) => Some(format!("{} · {}", img, q)),
+                    (Some(img), None) => Some(img),
+                    (None, Some(q)) => Some(q),
+                    (None, None) => None,
                 };
-                ("web ".to_string(), theme.accent_cyan, display, theme.gray)
+                let verb = if is_img { "img " } else { "web " };
+                (verb.to_string(), theme.accent_cyan, display, theme.gray)
             }
             "web_fetch" => {
-                let url = extract_streaming_json_field(raw_args, &["url"])
-                    .unwrap_or_else(|| "…".to_string());
+                let url = extract_streaming_json_field(raw_args, &["url"]);
                 ("fetch ".to_string(), theme.accent_cyan, url, theme.gray)
             }
             "grep_search" | "grep" => {
@@ -1314,21 +1516,19 @@ pub fn build_streaming_tool_preview_lines(
                 let text = if !path.is_empty() && path != "." {
                     let rel = format_relative_path(&path);
                     if q.is_empty() {
-                        format!("in {}", rel)
+                        Some(format!("in {}", rel))
                     } else {
-                        format!("\"{}\" in {}", q, rel)
+                        Some(format!("\"{}\" in {}", q, rel))
                     }
                 } else if !q.is_empty() {
-                    format!("\"{}\"", q)
+                    Some(format!("\"{}\"", q))
                 } else {
-                    "…".to_string()
+                    None
                 };
                 ("grep ".to_string(), theme.accent_blue, text, theme.gray)
             }
             "search_sessions" => {
-                let q = extract_streaming_json_field(raw_args, &["query"])
-                    .map(|q| format!("\"{q}\""))
-                    .unwrap_or_else(|| "…".to_string());
+                let q = extract_streaming_json_field(raw_args, &["query"]).map(|q| format!("\"{q}\""));
                 ("sessions ".to_string(), theme.accent_blue, q, theme.gray)
             }
             "schedule" => {
@@ -1341,52 +1541,50 @@ pub fn build_streaming_tool_preview_lines(
                 } else {
                     format!("{act} {}", corex_core::truncate_ellipsis(&detail, 48))
                 };
-                ("schedule ".to_string(), theme.accent_cyan, display, theme.gray)
+                ("schedule ".to_string(), theme.accent_cyan, Some(display), theme.gray)
             }
             "manage_task" | "tasks" => {
                 let act = extract_streaming_json_field(raw_args, &["action"])
                     .unwrap_or_else(|| "list".to_string());
                 let tid = extract_streaming_json_field(raw_args, &["task_id"]).unwrap_or_default();
                 let display = if tid.is_empty() { act } else { format!("{act} {tid}") };
-                ("task ".to_string(), theme.accent_cyan, display, theme.gray)
+                ("task ".to_string(), theme.accent_cyan, Some(display), theme.gray)
             }
             "browser" => {
-                let act = extract_streaming_json_field(raw_args, &["action"])
-                    .unwrap_or_else(|| "…".to_string());
+                let act = extract_streaming_json_field(raw_args, &["action"]);
                 let target = extract_streaming_json_field(raw_args, &["url", "selector", "text"]).unwrap_or_default();
-                let display = if target.is_empty() {
-                    act
-                } else {
-                    format!("{act} {}", corex_core::truncate_ellipsis(&target, 48))
-                };
+                let display = act.map(|a| {
+                    if target.is_empty() {
+                        a
+                    } else {
+                        format!("{a} {}", corex_core::truncate_ellipsis(&target, 48))
+                    }
+                });
                 ("browser ".to_string(), theme.accent_cyan, display, theme.gray)
             }
             "diagnostics" => {
                 let path = extract_streaming_json_field(raw_args, &["path", "dir_path"])
                     .map(|p| format_relative_path(&p))
                     .unwrap_or_else(|| "workspace".to_string());
-                ("diag ".to_string(), theme.accent_blue, path, theme.gray)
+                ("diag ".to_string(), theme.accent_blue, Some(path), theme.gray)
             }
             "corex_settings" => {
                 let act = extract_streaming_json_field(raw_args, &["action"])
                     .unwrap_or_else(|| "get".to_string());
                 let key = extract_streaming_json_field(raw_args, &["key"]).unwrap_or_default();
                 let display = if key.is_empty() { act } else { format!("{act} {key}") };
-                ("settings ".to_string(), theme.accent_purple, display, theme.gray)
+                ("settings ".to_string(), theme.accent_purple, Some(display), theme.gray)
             }
             "update_topic" => {
-                let topic = extract_streaming_json_field(raw_args, &["topic", "title"])
-                    .unwrap_or_else(|| "…".to_string());
+                let topic = extract_streaming_json_field(raw_args, &["topic", "title"]);
                 ("topic ".to_string(), theme.accent_purple, topic, theme.gray)
             }
             "get_internal_docs" => {
-                let topic = extract_streaming_json_field(raw_args, &["topic", "query"])
-                    .unwrap_or_else(|| "…".to_string());
+                let topic = extract_streaming_json_field(raw_args, &["topic", "query"]);
                 ("docs ".to_string(), theme.accent_blue, topic, theme.gray)
             }
             "activate_skill" => {
-                let name = extract_streaming_json_field(raw_args, &["name"])
-                    .unwrap_or_else(|| "…".to_string());
+                let name = extract_streaming_json_field(raw_args, &["name"]);
                 ("skill ".to_string(), theme.accent_purple, name, theme.gray)
             }
             "delegate_subagent" | "subagent" | "manage_subagents" => {
@@ -1394,13 +1592,13 @@ pub fn build_streaming_tool_preview_lines(
                 let action_lc = action.to_ascii_lowercase();
                 if matches!(action_lc.as_str(), "parallel" | "batch") {
                     let count = raw_args.matches("\"prompt\"").count().max(1);
-                    ("agents ".to_string(), theme.accent_purple, format!("parallel ({count})"), theme.gray)
+                    ("agents ".to_string(), theme.accent_purple, Some(format!("parallel ({count})")), theme.gray)
                 } else if !action.is_empty()
                     && !matches!(action_lc.as_str(), "delegate" | "spawn" | "run")
                 {
                     let tid = extract_streaming_json_field(raw_args, &["task_id"]).unwrap_or_default();
                     let display = if tid.is_empty() { action } else { format!("{action} {tid}") };
-                    ("agents ".to_string(), theme.accent_purple, display, theme.gray)
+                    ("agents ".to_string(), theme.accent_purple, Some(display), theme.gray)
                 } else {
                     let role = extract_streaming_json_field(raw_args, &["role"])
                         .unwrap_or_else(|| "worker".to_string());
@@ -1412,30 +1610,27 @@ pub fn build_streaming_tool_preview_lines(
                     } else {
                         format!("{} {}", role, corex_core::truncate_ellipsis(first_line, 50))
                     };
-                    ("agent ".to_string(), theme.accent_purple, display, theme.gray)
+                    ("agent ".to_string(), theme.accent_purple, Some(display), theme.gray)
                 }
             }
             "ask_user" => {
-                let q = extract_streaming_json_field(raw_args, &["question", "header"])
-                    .unwrap_or_else(|| "...".to_string());
+                let q = extract_streaming_json_field(raw_args, &["question", "header"]);
                 ("ask ".to_string(), theme.accent_cyan, q, theme.gray)
             }
             "save_memory" => {
-                let fact = extract_streaming_json_field(raw_args, &["fact"])
-                    .map(|f| format!("\"{f}\""))
-                    .unwrap_or_else(|| "…".to_string());
+                let fact = extract_streaming_json_field(raw_args, &["fact"]).map(|f| format!("\"{f}\""));
                 ("memory ".to_string(), theme.accent_purple, fact, theme.gray)
             }
-            "write_todos" => ("todos ".to_string(), theme.accent_cyan, "updating…".to_string(), theme.gray),
+            "write_todos" => ("todos ".to_string(), theme.accent_cyan, Some("updating".to_string()), theme.gray),
             other => {
                 let arg = if let Some(path_arg) =
                     extract_streaming_json_field(raw_args, &["path", "dir_path", "file_path"])
                 {
-                    format_relative_path(&path_arg)
+                    Some(format_relative_path(&path_arg))
                 } else if let Some(text_arg) =
                     extract_streaming_json_field(raw_args, &["query", "pattern", "action", "name"])
                 {
-                    text_arg
+                    Some(text_arg)
                 } else {
                     preview_fallback_arg(raw_args)
                 };
@@ -1445,20 +1640,103 @@ pub fn build_streaming_tool_preview_lines(
 
         let is_shell_stream = verb.ends_with("$ ");
         let verb_w = UnicodeWidthStr::width(verb.as_str());
-        let cursor_w = usize::from(is_last);
-        let budget = avail_width.saturating_sub(verb_w + cursor_w).max(6);
-        let cut_arg = crate::app::formatting::truncate_to_width(&arg_text, budget);
+        let kb_str = format_streaming_kb(raw_args.len());
 
         let mut spans = vec![
             Span::raw("  "),
             Span::styled(verb, Style::default().fg(verb_color).add_modifier(Modifier::BOLD)),
-            Span::styled(cut_arg, Style::default().fg(arg_color)),
         ];
-        if is_last {
-            let blink_on = (elapsed_secs * 2.5).rem_euclid(1.0) < 0.7;
-            let cursor_col = if blink_on { theme.accent_cyan } else { theme.muted };
-            spans.push(Span::styled("▍", Style::default().fg(cursor_col)));
+
+        match arg_opt {
+            None => {
+                const TICKS: usize = 8;
+                let rem = avail_width.saturating_sub(verb_w);
+                let tick_count = TICKS.min(rem.max(1));
+                let head = (elapsed_secs * 10.0 - idx as f32 * 0.6).rem_euclid(tick_count as f32);
+                for i in 0..tick_count {
+                    let d = i as f32 - head;
+                    let g = (-(d * d) / 2.2).exp();
+                    spans.push(Span::styled(
+                        "▪",
+                        Style::default().fg(lerp_color(theme.rule, verb_color, g)),
+                    ));
+                }
+                let kb_suffix = format!("  {kb_str}");
+                if rem >= tick_count + UnicodeWidthStr::width(kb_suffix.as_str()) {
+                    spans.push(Span::styled(kb_suffix, Style::default().fg(theme.muted)));
+                }
+            }
+            Some(arg_text) => {
+                let (adds, dels) = if is_edit_like && is_last {
+                    count_streaming_edit_deltas(tool_name, raw_args)
+                } else {
+                    (0, 0)
+                };
+                let show_telemetry = is_last;
+
+                let delta_parts = if show_telemetry && is_edit_like && (adds > 0 || dels > 0) {
+                    Some((format!("+{adds}"), (dels > 0).then(|| format!("-{dels}"))))
+                } else {
+                    None
+                };
+
+                let min_arg_cols = 14usize;
+                let rem = avail_width.saturating_sub(verb_w);
+                let bar_w = if show_telemetry { 8usize } else { 0 };
+                let kb_w = if show_telemetry { 2 + kb_str.len() } else { 0 };
+                let delta_w = delta_parts.as_ref().map_or(0, |(a, d)| {
+                    2 + a.len() + d.as_ref().map_or(0, |ds| 1 + ds.len())
+                });
+
+                let include_bar = show_telemetry && rem >= min_arg_cols + bar_w;
+                let include_kb = include_bar && rem >= min_arg_cols + bar_w + kb_w;
+                let include_delta = include_kb && delta_parts.is_some() && rem >= min_arg_cols + bar_w + kb_w + delta_w;
+
+                let suffix_w = (if include_bar { bar_w } else { 0 })
+                    + (if include_kb { kb_w } else { 0 })
+                    + (if include_delta { delta_w } else { 0 });
+
+                let arg_budget = rem.saturating_sub(suffix_w).max(6);
+                let cut_arg = if is_path_arg && UnicodeWidthStr::width(arg_text.as_str()) > arg_budget {
+                    crate::text::fit_path(&arg_text, arg_budget)
+                } else {
+                    crate::app::formatting::truncate_to_width(&arg_text, arg_budget)
+                };
+                spans.push(Span::styled(cut_arg, Style::default().fg(arg_color)));
+
+                if include_bar {
+                    const BARS: usize = 6;
+                    let filled = filled_telemetry_bars(raw_args.len());
+                    let pulse = 0.5 + 0.5 * (elapsed_secs * 8.0).sin();
+                    spans.push(Span::raw("  "));
+                    for i in 0..BARS {
+                        if i < filled {
+                            let is_head = i + 1 == filled;
+                            let col = if is_head {
+                                lerp_color(verb_color, theme.text_strong, pulse * 0.65)
+                            } else {
+                                verb_color
+                            };
+                            spans.push(Span::styled("━", Style::default().fg(col)));
+                        } else {
+                            spans.push(Span::styled("─", Style::default().fg(theme.rule)));
+                        }
+                    }
+                }
+                if include_kb {
+                    spans.push(Span::styled(format!("  {kb_str}"), Style::default().fg(theme.muted)));
+                }
+                if include_delta {
+                    if let Some((add_s, del_opt)) = delta_parts {
+                        spans.push(Span::styled(format!("  {add_s}"), Style::default().fg(theme.diff_added_fg)));
+                        if let Some(del_s) = del_opt {
+                            spans.push(Span::styled(format!(" {del_s}"), Style::default().fg(theme.diff_removed_fg)));
+                        }
+                    }
+                }
+            }
         }
+
         let mut line = Line::from(spans);
         if is_shell_stream {
             let used = line.width();
@@ -1676,13 +1954,14 @@ mod tests {
 
         let early = render(r#"{"queries": ["#);
         assert!(
-            early.contains("web ..."),
-            "early partial JSON should show ellipsis: {early}"
+            early.contains("web ▪▪▪▪▪▪▪▪"),
+            "early partial JSON should show #11 precision micro-ticks: {early}"
         );
         assert!(
             !early.contains("{\"queries\""),
             "raw JSON must not leak: {early}"
         );
+        assert!(!early.contains('▍'), "blinking block cursor should be gone: {early}");
 
         let partial = render(r#"{"queries": ["sluisr deepseek cli", "sluisr github"#);
         assert!(
@@ -1695,6 +1974,77 @@ mod tests {
             complete.contains("web \"sluisr deepseek cli\" · \"sluisr github corex\""),
             "{complete}"
         );
+    }
+
+    #[test]
+    fn streaming_apply_patch_extracts_begin_patch_target_and_live_telemetry() {
+        let theme = Theme::default();
+        let make = |name: &str, args: &str| {
+            vec![corex_core::types::ToolCall {
+                id: "call_patch".to_string(),
+                call_type: "function".to_string(),
+                function: corex_core::types::FunctionCall {
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                },
+                extra_content: None,
+            }]
+        };
+        let render = |name: &str, args: &str, w: usize| -> String {
+            build_streaming_tool_preview_lines(&make(name, args), 1.2, w, &theme)
+                .into_iter()
+                .map(|l| l.spans.into_iter().map(|s| s.content.into_owned()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let waiting = render("apply_patch", r#"{"patch": "*** Begin Patch\n"#, 100);
+        assert!(waiting.contains("edit ▪▪▪▪▪▪▪▪"), "{waiting}");
+        assert!(waiting.contains("KB"), "{waiting}");
+        assert!(!waiting.contains('…') && !waiting.contains('▍'), "{waiting}");
+
+        let streaming = render(
+            "apply_patch",
+            r#"{"patch": "*** Begin Patch\n*** Update File: crates/corex-tui/src/diff_view.rs\n@@\n-let old = 1;\n+let new_a = 2;\n+let new_b = 3;\n"#,
+            100,
+        );
+        assert!(streaming.contains("edit crates/corex-tui/src/diff_view.rs"), "{streaming}");
+        assert!(streaming.contains('━'), "should show precision progress bar: {streaming}");
+        assert!(streaming.contains("KB"), "should show byte telemetry: {streaming}");
+        assert!(streaming.contains("+2 -1"), "should show live diff line counts: {streaming}");
+        assert!(!streaming.contains('▍'), "{streaming}");
+
+        let narrow_lines = build_streaming_tool_preview_lines(
+            &make(
+                "apply_patch",
+                r#"{"patch": "*** Begin Patch\n*** Update File: crates/corex-tui/src/diff_view.rs\n@@\n-a\n+b\n"#,
+            ),
+            1.2,
+            28,
+            &theme,
+        );
+        assert!(narrow_lines[0].width() <= 28, "width {} > 28", narrow_lines[0].width());
+    }
+
+    #[test]
+    fn streaming_image_search_uses_img_verb_and_never_leaks_base64() {
+        let theme = Theme::default();
+        let call = vec![corex_core::types::ToolCall {
+            id: "call_img".to_string(),
+            call_type: "function".to_string(),
+            function: corex_core::types::FunctionCall {
+                name: "web_search".to_string(),
+                arguments: r#"{"type":"image_to_image","image_base64":"iVBORw0KGgoAAAANSUhEUgAAAA==","query":"same style"}"#.to_string(),
+            },
+            extra_content: None,
+        }];
+        let rendered: String = build_streaming_tool_preview_lines(&call, 0.5, 100, &theme)
+            .into_iter()
+            .map(|l| l.spans.into_iter().map(|s| s.content.into_owned()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("img [inline image] · \"same style\""), "{rendered}");
+        assert!(!rendered.contains("iVBORw0KGgo"), "base64 leaked: {rendered}");
     }
 
     #[test]

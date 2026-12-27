@@ -1275,28 +1275,85 @@ async fn run_headless(
                         let p = corex_tools::fs_tools::file_path_arg(&args_json).unwrap_or("");
                         ("Writing file", std::borrow::Cow::Borrowed(p))
                     }
-                    "edit" | "apply_patch" => {
+                    "edit" => {
                         let p = corex_tools::fs_tools::file_path_arg(&args_json).unwrap_or("");
                         ("Editing file", std::borrow::Cow::Borrowed(p))
+                    }
+                    "apply_patch" => {
+                        let targets = args_json
+                            .get("patch")
+                            .or_else(|| args_json.get("input"))
+                            .or_else(|| args_json.get("diff"))
+                            .and_then(|v| v.as_str())
+                            .map(corex_tools::ApplyPatchTool::extract_file_paths)
+                            .unwrap_or_default();
+                        if targets.len() > 1 {
+                            (
+                                "Editing files",
+                                std::borrow::Cow::Owned(format!("{} files ({}, …)", targets.len(), targets[0])),
+                            )
+                        } else if let Some(first) = targets.into_iter().next() {
+                            ("Editing file", std::borrow::Cow::Owned(first))
+                        } else {
+                            let p = corex_tools::fs_tools::file_path_arg(&args_json).unwrap_or("");
+                            ("Editing file", std::borrow::Cow::Borrowed(p))
+                        }
                     }
                     "glob" | "ls" | "list_directory" => {
                         let p = corex_tools::fs_tools::dir_path_arg(&args_json).unwrap_or(".");
                         ("Exploring directory", std::borrow::Cow::Borrowed(p))
                     }
                     "web_search" => {
-                        let mut queries: Vec<&str> = Vec::new();
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(p) = args_json
+                            .get("image_path")
+                            .or_else(|| args_json.get("image").and_then(|i| i.get("path")))
+                            .and_then(|c| c.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            parts.push(p.to_string());
+                        } else if let Some(u) = args_json
+                            .get("image_url")
+                            .or_else(|| args_json.get("image").and_then(|i| i.get("url")))
+                            .and_then(|c| c.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            parts.push(u.to_string());
+                        } else if args_json.get("image_base64").is_some()
+                            || args_json.get("image").and_then(|i| i.get("base64")).is_some()
+                        {
+                            parts.push("[inline image]".to_string());
+                        }
                         if let Some(q) = args_json.get("query").and_then(|c| c.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                            queries.push(q);
+                            parts.push(q.to_string());
                         }
                         if let Some(list) = args_json.get("queries").and_then(|v| v.as_array()) {
                             for q in list.iter().filter_map(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                                if !queries.contains(&q) {
-                                    queries.push(q);
+                                if !parts.iter().any(|existing| existing == q) {
+                                    parts.push(q.to_string());
                                 }
                             }
                         }
-                        let joined = queries.join(" · ");
-                        ("Searching web", std::borrow::Cow::Owned(joined))
+                        let stype = args_json
+                            .get("type")
+                            .or_else(|| args_json.get("mode"))
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("text");
+                        let label = if stype.eq_ignore_ascii_case("text_to_image")
+                            || stype.eq_ignore_ascii_case("image_to_image")
+                            || args_json.get("image_path").is_some()
+                            || args_json.get("image_url").is_some()
+                            || args_json.get("image_base64").is_some()
+                            || args_json.get("image").is_some()
+                        {
+                            "Searching images"
+                        } else {
+                            "Searching web"
+                        };
+                        let joined = parts.join(" · ");
+                        (label, std::borrow::Cow::Owned(joined))
                     }
                     "web_fetch" => {
                         let u = args_json.get("url").and_then(|c| c.as_str()).unwrap_or("");

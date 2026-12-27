@@ -1210,6 +1210,45 @@ use corex_core::types::ToolCall;
     }
 
     #[test]
+    fn multi_file_apply_patch_shows_file_count_not_dot_and_renders_all_files() {
+        let theme = Theme::default();
+        let plain_multi = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-old_a\n+new_a\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,1 +1,1 @@\n-old_b\n+new_b\n";
+        let args = serde_json::json!({
+            "file_path": ".",
+            "patch": plain_multi
+        })
+        .to_string();
+
+        let call_line: String = format_tool_call_spans("apply_patch", &args, &theme, false)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(
+            call_line, "edit 2 files (src/a.rs, …)",
+            "must never display 'edit .' for multi-file patches: {call_line}"
+        );
+
+        let msg = Message::tool_response("call_1", "Patched 2 files via apply_patch: src/a.rs, src/b.rs.");
+        let rendered = plain(&render_single_message_with_pending_and_thinking(
+            0,
+            &msg,
+            None,
+            &theme,
+            80,
+            None,
+            true,
+            false,
+            Some(("apply_patch", args.as_str())),
+            false,
+        ))
+        .join("\n");
+        assert!(rendered.contains("▸ src/a.rs"), "first file header missing: {rendered}");
+        assert!(rendered.contains("▸ src/b.rs"), "second file header missing: {rendered}");
+        assert!(rendered.contains("+ new_a"), "first file diff missing: {rendered}");
+        assert!(rendered.contains("+ new_b"), "second file diff missing: {rendered}");
+    }
+
+    #[test]
     fn an_applied_patch_shows_its_code_in_the_conversation() {
         let theme = Theme::default();
         let args = serde_json::json!({

@@ -208,7 +208,7 @@ fn prune_stale_locks_in(dir: &Path, max_age: std::time::Duration) -> usize {
 ///
 /// Locks whose last holder has gone are pruned so the registry does not grow without bound over a
 /// long session.
-fn normalize_lock_key(path: &Path) -> PathBuf {
+pub fn normalize_lock_key(path: &Path) -> PathBuf {
     if let Ok(canon) = path.canonicalize() {
         return canon;
     }
@@ -268,6 +268,17 @@ pub async fn lock_path(path: &Path) -> PathGuard {
         _process: process_guard,
         _os: os_guard,
     }
+}
+
+pub async fn lock_paths<P: AsRef<Path>>(paths: &[P]) -> Vec<PathGuard> {
+    let mut keys: Vec<PathBuf> = paths.iter().map(|p| normalize_lock_key(p.as_ref())).collect();
+    keys.sort();
+    keys.dedup();
+    let mut guards = Vec::with_capacity(keys.len());
+    for key in &keys {
+        guards.push(lock_path(key).await);
+    }
+    guards
 }
 
 #[cfg(test)]

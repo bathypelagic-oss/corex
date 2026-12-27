@@ -1,12 +1,14 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
 use diffy::Patch;
 
-use crate::fs_tools::{atomic_write, check_observed, lock_path, observe_file, resolve_path};
+use corex_core::{lock_paths, normalize_lock_key};
+use crate::fs_tools::{atomic_write, check_observed, observe_file, resolve_path};
 use crate::types::{Tool, ToolContext, ToolOutput};
 
 pub struct ApplyPatchTool;
@@ -89,8 +91,10 @@ impl ApplyPatchTool {
     }
 
     pub(crate) fn extract_file_path(hunk_header: &str) -> Option<String> {
-        if let Some(path) = codex_target(hunk_header) {
-            return Some(path.1);
+        if is_codex_envelope(hunk_header) {
+            if let Some(section) = split_codex_sections(hunk_header).into_iter().next() {
+                return Some(section.path);
+            }
         }
         let clean_path = |file: &str| -> Option<String> {
             let trimmed = file.trim().trim_matches('"').trim();
@@ -154,6 +158,19 @@ impl ApplyPatchTool {
         }
         None
     }
+
+    pub fn extract_file_paths(patch: &str) -> Vec<String> {
+        if is_codex_envelope(patch) {
+            return split_codex_sections(patch)
+                .into_iter()
+                .map(|s| s.path)
+                .collect();
+        }
+        split_unified_file_patches(patch)
+            .into_iter()
+            .filter_map(|chunk| Self::extract_file_path(&chunk))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -179,12 +196,7 @@ fn parse_hunk_starts(header: &str) -> Option<(usize, usize)> {
     Some((old_start, new_start))
 }
 
-/// Sanitizes LLM-generated patch inputs:
-/// - Strips markdown code blocks (```diff ... ```)
-/// - Strips prose preambles before the diff
-/// - Adds missing leading space to context lines
-/// - Recomputes exact hunk line counts in @@ headers so diffy never rejects count mismatches
-fn sanitize_and_repair_patch(raw: &str) -> Result<(String, Vec<ParsedHunk>), String> {
+fn strip_outer_markdown_fences(raw: &str) -> &str {
     let mut s = raw.trim_matches(|c| c == '\n' || c == '\r');
     if s.trim_start().starts_with("```") {
         s = s.trim_start();
@@ -196,14 +208,145 @@ fn sanitize_and_repair_patch(raw: &str) -> Result<(String, Vec<ParsedHunk>), Str
             s = stripped;
         }
     }
-    let s = s.trim_matches(|c| c == '\n' || c == '\r');
+    s.trim_matches(|c| c == '\n' || c == '\r')
+}
+
+fn split_unified_file_patches(raw: &str) -> Vec<String> {
+    let s = strip_outer_markdown_fences(raw);
+    let raw_lines: Vec<&str> = s.lines().collect();
+    let start_idx = raw_lines
+        .iter()
+        .position(|l| {
+            let t = l.trim_start();
+            t.starts_with("diff --git ")
+                || t.starts_with("--- ")
+                || t.starts_with("+++ ")
+                || t.starts_with("@@")
+        })
+        .unwrap_or(0);
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut seen_hunk = false;
+
+    for (rel_idx, line) in raw_lines[start_idx..].iter().enumerate() {
+        let line_no_cr = line.trim_end_matches('\r');
+        let trimmed_start = line_no_cr.trim_start();
+        let abs_idx = start_idx + rel_idx;
+
+        if trimmed_start.trim_end() == "```" {
+            let has_remaining_diff = raw_lines[abs_idx + 1..].iter().any(|l| {
+                let lt = l.trim_end_matches('\r');
+                lt.starts_with('+')
+                    || lt.starts_with('-')
+                    || lt.starts_with("@@")
+                    || lt.starts_with("diff --git ")
+            });
+            if !has_remaining_diff {
+                break;
+            }
+            let next_significant = raw_lines[abs_idx + 1..]
+                .iter()
+                .map(|l| l.trim_end_matches('\r').trim_start())
+                .find(|l| !l.is_empty() && !l.starts_with("```"));
+            if next_significant
+                .is_some_and(|n| n.starts_with("diff --git ") || n.starts_with("--- "))
+            {
+                continue;
+            }
+        }
+        if !seen_hunk && trimmed_start.starts_with("```") {
+            continue;
+        }
+        if seen_hunk && trimmed_start.starts_with("```") {
+            let next_significant = raw_lines[abs_idx + 1..]
+                .iter()
+                .map(|l| l.trim_end_matches('\r').trim_start())
+                .find(|l| !l.is_empty());
+            if next_significant
+                .is_some_and(|n| n.starts_with("diff --git ") || n.starts_with("--- "))
+            {
+                continue;
+            }
+        }
+
+        let starts_git_file = if seen_hunk {
+            line_no_cr.starts_with("diff --git ")
+        } else {
+            trimmed_start.starts_with("diff --git ")
+        };
+        if starts_git_file && !current.is_empty() {
+            while current.last().is_some_and(|l| l.is_empty()) {
+                current.pop();
+            }
+            if !current.is_empty() {
+                chunks.push(current.join("\n"));
+                current.clear();
+            }
+            seen_hunk = false;
+            current.push(line_no_cr);
+            continue;
+        }
+
+        if seen_hunk && line_no_cr.starts_with("--- ") {
+            let next_is_plus = raw_lines
+                .get(abs_idx + 1)
+                .is_some_and(|n| n.trim_end_matches('\r').starts_with("+++ "));
+            let after_is_hunk = raw_lines
+                .get(abs_idx + 2)
+                .is_some_and(|a| a.trim_end_matches('\r').starts_with("@@"));
+            if next_is_plus && after_is_hunk {
+                while current.last().is_some_and(|l| l.is_empty()) {
+                    current.pop();
+                }
+                if !current.is_empty() {
+                    chunks.push(current.join("\n"));
+                    current.clear();
+                }
+                seen_hunk = false;
+                current.push(line_no_cr);
+                continue;
+            }
+        }
+
+        let is_hunk = if seen_hunk {
+            line_no_cr.starts_with("@@")
+        } else {
+            trimmed_start.starts_with("@@")
+        };
+        if is_hunk {
+            seen_hunk = true;
+        }
+
+        current.push(line_no_cr);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current.join("\n"));
+    }
+    if chunks.is_empty() && !s.is_empty() {
+        chunks.push(s.to_string());
+    }
+    chunks
+}
+
+/// Sanitizes a single-file LLM-generated unified diff:
+/// - Strips markdown code blocks (```diff ... ```)
+/// - Strips prose preambles before the diff
+/// - Adds missing leading space to context lines
+/// - Recomputes exact hunk line counts in @@ headers so diffy never rejects count mismatches
+fn sanitize_and_repair_patch(raw: &str) -> Result<(String, Vec<ParsedHunk>), String> {
+    let s = strip_outer_markdown_fences(raw);
 
     let raw_lines: Vec<&str> = s.lines().collect();
     let start_idx = raw_lines
         .iter()
         .position(|l| {
             let t = l.trim_start();
-            t.starts_with("--- ") || t.starts_with("+++ ") || t.starts_with("@@")
+            t.starts_with("diff --git ")
+                || t.starts_with("--- ")
+                || t.starts_with("+++ ")
+                || t.starts_with("@@")
         })
         .unwrap_or(0);
 
@@ -216,27 +359,16 @@ fn sanitize_and_repair_patch(raw: &str) -> Result<(String, Vec<ParsedHunk>), Str
         let line_no_cr = line.trim_end_matches('\r');
         let trimmed_start = line_no_cr.trim_start();
 
-        // Inside a hunk `--- x` is a removed `-- x` line (an SQL or Lua comment): it only starts
-        // another file when a `+++ ` header follows it.
-        let is_file_header = if current_hunk.is_none() {
-            trimmed_start.starts_with("--- ") || trimmed_start.starts_with("+++ ") || trimmed_start.starts_with("diff --git ")
-        } else {
-            let next_is_plus_header = raw_lines
-                .get(start_idx + rel_idx + 1)
-                .is_some_and(|next| next.starts_with("+++ "));
-            line_no_cr.starts_with("diff --git ") || (line_no_cr.starts_with("--- ") && next_is_plus_header)
-        };
-
-        if is_file_header {
-            if current_hunk.is_some() || !hunks.is_empty() {
-                return Err(
-                    "Multi-file patches are not supported in a single apply_patch call; please patch one file at a time.".to_string(),
-                );
+        if current_hunk.is_none() && hunks.is_empty() {
+            if trimmed_start.starts_with("--- ")
+                || trimmed_start.starts_with("+++ ")
+                || trimmed_start.starts_with("diff --git ")
+            {
+                if trimmed_start.starts_with("--- ") || trimmed_start.starts_with("+++ ") {
+                    header_lines.push(trimmed_start.trim_end().to_string());
+                }
+                continue;
             }
-            if trimmed_start.starts_with("--- ") || trimmed_start.starts_with("+++ ") {
-                header_lines.push(trimmed_start.trim_end().to_string());
-            }
-            continue;
         }
 
         // Only treat `@@` as a hunk header if it starts at column 0 (or before any hunk has started)
@@ -325,31 +457,121 @@ fn sanitize_and_repair_patch(raw: &str) -> Result<(String, Vec<ParsedHunk>), Str
     Ok((repaired_diff, hunks))
 }
 
+struct CodexSection<'a> {
+    op: &'static str,
+    path: String,
+    body_lines: Vec<&'a str>,
+}
 
-/// The operation and path of a `*** Begin Patch` envelope (the format Codex and many models
-/// write), from its first `*** Update/Add/Delete File:` line.
-fn codex_target(patch: &str) -> Option<(&'static str, String)> {
-    patch.lines().find_map(|l| {
-        let l = l.trim();
-        [("update", "*** Update File:"), ("add", "*** Add File:"), ("delete", "*** Delete File:")]
-            .iter()
-            .find_map(|(op, prefix)| l.strip_prefix(prefix).map(|p| (*op, p.trim().to_string())))
+fn parse_codex_directive(line: &str) -> Option<(&'static str, String)> {
+    let l = line.trim();
+    [
+        ("update", "*** Update File:"),
+        ("add", "*** Add File:"),
+        ("delete", "*** Delete File:"),
+    ]
+    .iter()
+    .find_map(|(op, prefix)| {
+        l.strip_prefix(prefix)
+            .map(|p| (*op, p.trim().to_string()))
+            .filter(|(_, p)| !p.is_empty())
     })
 }
 
-/// Rewrites a `*** Begin Patch` envelope as a unified diff for one file. Its hunks carry no line
+fn is_codex_envelope(patch: &str) -> bool {
+    let s = strip_outer_markdown_fences(patch);
+    for line in s.lines() {
+        let t = line.trim_start();
+        if t.is_empty() || t.starts_with("```") {
+            continue;
+        }
+        if t.starts_with("*** Begin Patch") {
+            return true;
+        }
+        if t.starts_with("diff --git ")
+            || t.starts_with("--- ")
+            || t.starts_with("+++ ")
+            || t.starts_with("@@")
+        {
+            return false;
+        }
+        if parse_codex_directive(t).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_codex_sections(patch: &str) -> Vec<CodexSection<'_>> {
+    let s = strip_outer_markdown_fences(patch);
+    let mut lines = s.lines().peekable();
+    let mut base_indent: Option<usize> = None;
+
+    if s.lines().any(|l| l.trim_start().starts_with("*** Begin Patch")) {
+        for line in lines.by_ref() {
+            let line_no_cr = line.trim_end_matches('\r');
+            let trimmed = line_no_cr.trim_start();
+            if trimmed.starts_with("*** Begin Patch") {
+                base_indent = Some(line_no_cr.len() - trimmed.len());
+                break;
+            }
+        }
+    }
+
+    let mut sections: Vec<CodexSection<'_>> = Vec::new();
+    let mut current: Option<CodexSection<'_>> = None;
+
+    for raw_line in lines {
+        let line_no_cr = raw_line.trim_end_matches('\r');
+        let stripped = match base_indent {
+            Some(indent) if line_no_cr.len() >= indent && line_no_cr[..indent].chars().all(|c| c == ' ') => {
+                &line_no_cr[indent..]
+            }
+            _ => line_no_cr,
+        };
+
+        if stripped.starts_with("*** End Patch") || (current.is_none() && stripped.trim_start().starts_with("*** End Patch")) {
+            break;
+        }
+
+        let is_directive_col = stripped.starts_with("*** ")
+            || (current.is_none() && stripped.trim_start().starts_with("*** "));
+        if is_directive_col {
+            if let Some((op, path)) = parse_codex_directive(stripped) {
+                if base_indent.is_none() {
+                    base_indent = Some(line_no_cr.len() - line_no_cr.trim_start().len());
+                }
+                if let Some(sec) = current.take() {
+                    sections.push(sec);
+                }
+                current = Some(CodexSection {
+                    op,
+                    path,
+                    body_lines: Vec::new(),
+                });
+                continue;
+            }
+        }
+
+        if let Some(ref mut sec) = current {
+            sec.body_lines.push(stripped);
+        }
+    }
+
+    if let Some(sec) = current {
+        sections.push(sec);
+    }
+
+    sections
+}
+
+/// Rewrites one `*** Begin Patch` file section as a unified diff. Its hunks carry no line
 /// numbers, so each is located in `original` (the old side, or the new side when the patch was
 /// already applied) to give the rest of the pipeline real positions.
-fn codex_to_unified(patch: &str, original: Option<&str>) -> Result<String, String> {
-    let (op, path) = codex_target(patch).ok_or("no '*** Update File:' line")?;
-    let files = patch.lines().filter(|l| {
-        let l = l.trim_start();
-        l.starts_with("*** Update File:") || l.starts_with("*** Add File:") || l.starts_with("*** Delete File:")
-    });
-    if files.count() > 1 {
-        return Err("Multi-file patches are not supported in a single apply_patch call; please patch one file at a time.".into());
-    }
-    if patch.lines().any(|l| l.trim_start().starts_with("*** Move to:")) {
+fn codex_section_to_unified(section: &CodexSection<'_>, original: Option<&str>) -> Result<String, String> {
+    let op = section.op;
+    let path = &section.path;
+    if section.body_lines.iter().any(|l| l.trim_start().starts_with("*** Move to:")) {
         return Err("'*** Move to:' is not supported: move the file with a shell command, then patch it.".into());
     }
     let original = original.unwrap_or("").replace("\r\n", "\n");
@@ -363,11 +585,10 @@ fn codex_to_unified(patch: &str, original: Option<&str>) -> Result<String, Strin
         return Ok(format!("--- a/{path}\n+++ /dev/null\n@@ -1,{} +0,0 @@\n{body}", file.len()));
     }
 
-    let body = patch
-        .lines()
-        .skip_while(|l| !l.trim_start().starts_with("*** Update File:") && !l.trim_start().starts_with("*** Add File:"))
-        .skip(1)
-        .take_while(|l| !l.trim_start().starts_with("*** End Patch"))
+    let body = section
+        .body_lines
+        .iter()
+        .copied()
         .filter(|l| l.trim() != "*** End of File");
     if op == "add" {
         let lines: Vec<String> = body.map(|l| l.strip_prefix('+').unwrap_or(l).to_string()).collect();
@@ -393,7 +614,7 @@ fn codex_to_unified(patch: &str, original: Option<&str>) -> Result<String, Strin
     }
     hunks.retain(|h| h.iter().any(|(c, _)| *c != ' '));
     if hunks.is_empty() {
-        return Err("the patch has no + or - lines".into());
+        return Err(format!("the patch for {path} has no + or - lines"));
     }
 
     let find = |needle: &[&str], from: usize| -> Option<usize> {
@@ -627,7 +848,7 @@ impl Tool for ApplyPatchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Applies unified diff patches directly to files. Fast, atomic, and token-efficient for code editing. [PREFERRED for code edits]"
+        "Applies unified diff patches (or '*** Begin Patch' envelopes) atomically to one or more files in a single call. Fast, atomic, and token-efficient for code editing. [PREFERRED for code edits]"
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -636,11 +857,11 @@ impl Tool for ApplyPatchTool {
             "properties": {
                 "patch": {
                     "type": "string",
-                    "description": "The unified diff patch content to apply."
+                    "description": "The unified diff patch (or '*** Begin Patch' envelope) to apply. Supports single-file and multi-file patches in one atomic call."
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "Optional: Path of the file to patch if not specified in diff headers (supports ~/)."
+                    "description": "Optional: Path of the file to patch when applying a single-file diff without file headers (supports ~/). Omit for multi-file patches."
                 }
             },
             "required": ["patch"]
@@ -653,17 +874,22 @@ impl Tool for ApplyPatchTool {
             .or_else(|| args.get("diff"))
             .and_then(|v| v.as_str())
             .or_else(|| args.as_str());
-        let file_opt = patch_opt
-            .and_then(Self::extract_file_path)
-            .or_else(|| {
-                args.get("file_path")
-                    .or_else(|| args.get("path"))
-                    .or_else(|| args.get("file"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            });
-        if let Some(rel) = file_opt {
-            let path = resolve_path(&context.workspace_dir, &rel);
+        let mut files = patch_opt
+            .map(Self::extract_file_paths)
+            .unwrap_or_default();
+        if files.is_empty() {
+            if let Some(f) = args.get("file_path")
+                .or_else(|| args.get("path"))
+                .or_else(|| args.get("file"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                files.push(f.to_string());
+            }
+        }
+        for rel in &files {
+            let path = resolve_path(&context.workspace_dir, rel);
             if !crate::fs_tools::is_within_workspace(&path, &context.workspace_dir)
                 || crate::fs_tools::is_sensitive_system_path(&path)
                 || crate::fs_tools::is_protected_write_path(&path)
@@ -684,7 +910,7 @@ impl Tool for ApplyPatchTool {
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
-        let patch_str = match args.get("patch")
+        let raw_patch = match args.get("patch")
             .or_else(|| args.get("input"))
             .or_else(|| args.get("diff"))
             .and_then(|v| v.as_str())
@@ -693,150 +919,320 @@ impl Tool for ApplyPatchTool {
             Some(p) if !p.trim().is_empty() => p,
             _ => return Ok(ToolOutput::error("Error: 'patch' parameter cannot be empty.")),
         };
-        let converted;
-        let patch_str = if let Some((_, path)) = codex_target(patch_str) {
-            let original = fs::read_to_string(resolve_path(&context.workspace_dir, &path)).ok();
-            match codex_to_unified(patch_str, original.as_deref()) {
-                Ok(unified) => {
-                    converted = unified;
-                    converted.as_str()
-                }
-                Err(e) => return Ok(ToolOutput::error(format!("Error: {e}"))),
+
+        enum PatchStep<'a> {
+            Codex(CodexSection<'a>),
+            Unified(String),
+        }
+
+        struct ResolvedStep<'a> {
+            target_file: String,
+            target_path: PathBuf,
+            lock_key: PathBuf,
+            step: PatchStep<'a>,
+        }
+
+        let fallback_file = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .or_else(|| args.get("file"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut steps: Vec<ResolvedStep<'_>> = Vec::new();
+        if is_codex_envelope(raw_patch) {
+            let sections = split_codex_sections(raw_patch);
+            if sections.is_empty() {
+                return Ok(ToolOutput::error("Error: no '*** Update File:' line"));
+            }
+            for sec in sections {
+                let target_file = sec.path.clone();
+                let target_path = resolve_path(&context.workspace_dir, &target_file);
+                let lock_key = normalize_lock_key(&target_path);
+                steps.push(ResolvedStep {
+                    target_file,
+                    target_path,
+                    lock_key,
+                    step: PatchStep::Codex(sec),
+                });
             }
         } else {
-            patch_str
-        };
-
-        // Extract target file path before repair or from raw patch headers
-        let target_file = match Self::extract_file_path(patch_str) {
-            Some(f) => f,
-            None => match args.get("file_path")
-                .or_else(|| args.get("path"))
-                .or_else(|| args.get("file"))
-                .and_then(|v| v.as_str())
-            {
-                Some(f) => f.to_string(),
-                None => {
-                    return Ok(ToolOutput::error(
-                        "Error: Could not determine target file from diff headers (e.g. '+++ b/path/to/file') and 'file_path' was not provided."
-                    ));
-                }
-            },
-        };
-
-        let target_path = resolve_path(&context.workspace_dir, &target_file);
-        if crate::fs_tools::is_sensitive_system_path(&target_path) {
-            return Ok(ToolOutput::error(format!(
-                "Access denied: patching sensitive credential or authentication file '{}' is forbidden.",
-                target_file
-            )));
-        }
-        if crate::fs_tools::is_protected_write_path(&target_path) {
-            return Ok(ToolOutput::error(format!(
-                "Refusing to patch protected path '{}': shell startup files, git hooks and cron \
-                 entries can execute arbitrary code. Edit it manually if this is intentional.",
-                target_file
-            )));
-        }
-
-        // Hold the per-path lock across the whole read-modify-write
-        let _guard = lock_path(&target_path).await;
-
-        let original_content = if target_path.exists() {
-            match fs::read_to_string(&target_path) {
-                Ok(c) => c,
-                Err(e) => return Ok(ToolOutput::error(format!("Failed to read target file {}: {}", target_path.display(), e))),
-            }
-        } else {
-            String::new()
-        };
-
-        // Models wrap patches in fences and miscount hunks: clean that up before parsing.
-        let (repaired_patch, hunks) = match sanitize_and_repair_patch(patch_str) {
-            Ok(res) => res,
-            Err(err) => return Ok(ToolOutput::error(err)),
-        };
-        let normalized_patch = Self::normalize_patch(&repaired_patch);
-
-        if let Err(msg) = check_observed(&target_path, &target_file) {
-            return Ok(ToolOutput::error(msg));
-        }
-
-        if already_applied(&original_content, &hunks) {
-            return Ok(ToolOutput::error(format!(
-                "The patch is already applied to {}: its added lines are already in place. Read the file to confirm instead of applying it again.",
-                target_file
-            )));
-        }
-
-        let mut patch_result = None;
-        if let Ok(diffy_patch) = Patch::from_str(normalized_patch.as_ref()) {
-            if let Ok(res) = Self::apply_tolerating_format_differences(&original_content, &diffy_patch) {
-                if res != original_content {
-                    patch_result = Some(res);
-                }
+            let chunks = split_unified_file_patches(raw_patch);
+            let single_chunk = chunks.len() == 1;
+            for chunk in chunks {
+                let target_file = match Self::extract_file_path(&chunk) {
+                    Some(f) => f,
+                    None if single_chunk => match fallback_file {
+                        Some(f) => f.to_string(),
+                        None => {
+                            return Ok(ToolOutput::error(
+                                "Error: Could not determine target file from diff headers (e.g. '+++ b/path/to/file') and 'file_path' was not provided."
+                            ));
+                        }
+                    },
+                    None => {
+                        return Ok(ToolOutput::error(
+                            "Error: Could not determine target file from diff headers (e.g. '+++ b/path/to/file') in multi-file patch."
+                        ));
+                    }
+                };
+                let target_path = resolve_path(&context.workspace_dir, &target_file);
+                let lock_key = normalize_lock_key(&target_path);
+                steps.push(ResolvedStep {
+                    target_file,
+                    target_path,
+                    lock_key,
+                    step: PatchStep::Unified(chunk),
+                });
             }
         }
 
-        // Strict application failed or changed nothing: retry matching each hunk by content.
-        if patch_result.is_none() && !hunks.is_empty() {
-            match apply_fuzzy_hunks(&original_content, &hunks) {
-                Ok(res) if res != original_content => {
-                    patch_result = Some(res);
-                }
-                Err(fuzzy_err) => {
-                    tracing::debug!("apply_patch fuzzy fallback failed: {}", fuzzy_err);
-                }
-                _ => {}
-            }
-        }
-
-        let patched_content = match patch_result {
-            Some(res) => res,
-            None => {
+        for s in &steps {
+            if crate::fs_tools::is_sensitive_system_path(&s.target_path) {
                 return Ok(ToolOutput::error(format!(
-                    "Patch application failed for {}. The hunk context does not match the current file \
-                     content or produced no change. Please read the file again and provide updated context.",
-                    target_file
+                    "Access denied: patching sensitive credential or authentication file '{}' is forbidden.",
+                    s.target_file
                 )));
             }
-        };
+            if crate::fs_tools::is_protected_write_path(&s.target_path) {
+                return Ok(ToolOutput::error(format!(
+                    "Refusing to patch protected path '{}': shell startup files, git hooks and cron \
+                     entries can execute arbitrary code. Edit it manually if this is intentional.",
+                    s.target_file
+                )));
+            }
+        }
 
-        // Compare-and-swap: refuse to clobber a file that changed under us
-        if let Ok(current) = fs::read_to_string(&target_path) {
-            if current != original_content {
+        let lock_targets: Vec<&Path> = steps.iter().map(|s| s.target_path.as_path()).collect();
+        let _guards = lock_paths(&lock_targets).await;
+
+        struct FileRecord {
+            target_file: String,
+            target_path: PathBuf,
+            lock_key: PathBuf,
+            disk_original: Option<String>,
+        }
+
+        let mut unique_order: Vec<FileRecord> = Vec::new();
+        let mut virtual_state: HashMap<PathBuf, Option<String>> = HashMap::new();
+
+        for step in &steps {
+            if !virtual_state.contains_key(&step.lock_key) {
+                if let Err(msg) = check_observed(&step.target_path, &step.target_file) {
+                    return Ok(ToolOutput::error(msg));
+                }
+                let disk_original = if step.target_path.exists() {
+                    match fs::read_to_string(&step.target_path) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            return Ok(ToolOutput::error(format!(
+                                "Failed to read target file {}: {}",
+                                step.target_path.display(),
+                                e
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+                virtual_state.insert(step.lock_key.clone(), disk_original.clone());
+                unique_order.push(FileRecord {
+                    target_file: step.target_file.clone(),
+                    target_path: step.target_path.clone(),
+                    lock_key: step.lock_key.clone(),
+                    disk_original,
+                });
+            }
+
+            let current_virtual = virtual_state
+                .get(&step.lock_key)
+                .and_then(|o| o.as_deref());
+            let original_content = current_virtual.unwrap_or("");
+
+            let unified_owned;
+            let unified_str: &str = match &step.step {
+                PatchStep::Codex(sec) => match codex_section_to_unified(sec, current_virtual) {
+                    Ok(u) => {
+                        unified_owned = u;
+                        unified_owned.as_str()
+                    }
+                    Err(e) => return Ok(ToolOutput::error(format!("Error: {e}"))),
+                },
+                PatchStep::Unified(chunk) => chunk.as_str(),
+            };
+
+            // Models wrap patches in fences and miscount hunks: clean that up before parsing.
+            let (repaired_patch, hunks) = match sanitize_and_repair_patch(unified_str) {
+                Ok(res) => res,
+                Err(err) => return Ok(ToolOutput::error(err)),
+            };
+            let normalized_patch = Self::normalize_patch(&repaired_patch);
+
+            if already_applied(original_content, &hunks) {
+                return Ok(ToolOutput::error(format!(
+                    "The patch is already applied to {}: its added lines are already in place. Read the file to confirm instead of applying it again.",
+                    step.target_file
+                )));
+            }
+
+            let mut patch_result = None;
+            if let Ok(diffy_patch) = Patch::from_str(normalized_patch.as_ref()) {
+                if let Ok(res) = Self::apply_tolerating_format_differences(original_content, &diffy_patch) {
+                    if res != original_content {
+                        patch_result = Some(res);
+                    }
+                }
+            }
+
+            // Strict application failed or changed nothing: retry matching each hunk by content.
+            if patch_result.is_none() && !hunks.is_empty() {
+                match apply_fuzzy_hunks(original_content, &hunks) {
+                    Ok(res) if res != original_content => {
+                        patch_result = Some(res);
+                    }
+                    Err(fuzzy_err) => {
+                        tracing::debug!("apply_patch fuzzy fallback failed for {}: {}", step.target_file, fuzzy_err);
+                    }
+                    _ => {}
+                }
+            }
+
+            let patched_content = match patch_result {
+                Some(res) => res,
+                None => {
+                    return Ok(ToolOutput::error(format!(
+                        "Patch application failed for {}. The hunk context does not match the current file \
+                         content or produced no change. Please read the file again and provide updated context.",
+                        step.target_file
+                    )));
+                }
+            };
+
+            if Self::deletes_target(unified_str) {
+                if !patched_content.is_empty() {
+                    return Ok(ToolOutput::error(format!(
+                        "The patch deletes {} (+++ /dev/null) but does not remove all of its lines. Read the file again and retry.",
+                        step.target_file
+                    )));
+                }
+                virtual_state.insert(step.lock_key.clone(), None);
+            } else {
+                virtual_state.insert(step.lock_key.clone(), Some(patched_content));
+            }
+        }
+
+        for rec in &unique_order {
+            let current_disk = if rec.target_path.exists() {
+                match fs::read_to_string(&rec.target_path) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        return Ok(ToolOutput::error(format!(
+                            "Failed to verify target file {}: {}",
+                            rec.target_path.display(),
+                            e
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            if current_disk != rec.disk_original {
                 return Ok(ToolOutput::error(format!(
                     "Refusing to patch {}: the file changed on disk after it was read. Re-read it and retry.",
-                    target_file
+                    rec.target_file
                 )));
             }
         }
 
-        if Self::deletes_target(patch_str) {
-            if !patched_content.is_empty() {
-                return Ok(ToolOutput::error(format!(
-                    "The patch deletes {} (+++ /dev/null) but does not remove all of its lines. Read the file again and retry.",
-                    target_file
-                )));
+        let mut committed: Vec<&FileRecord> = Vec::with_capacity(unique_order.len());
+        let mut outcomes: Vec<(&str, &str)> = Vec::with_capacity(unique_order.len());
+
+        let rollback = |committed: &[&FileRecord]| {
+            for prev in committed.iter().rev() {
+                match &prev.disk_original {
+                    Some(orig) => {
+                        if atomic_write(&prev.target_path, orig).is_ok() {
+                            observe_file(&prev.target_path);
+                        }
+                    }
+                    None => {
+                        let _ = fs::remove_file(&prev.target_path);
+                    }
+                }
             }
-            if let Err(e) = fs::remove_file(&target_path) {
-                return Ok(ToolOutput::error(format!("Failed to delete {}: {}", target_path.display(), e)));
+        };
+
+        for rec in &unique_order {
+            let final_state = virtual_state.get(&rec.lock_key).and_then(|o| o.as_deref());
+            match final_state {
+                None => {
+                    if rec.target_path.exists() {
+                        if let Err(e) = fs::remove_file(&rec.target_path) {
+                            rollback(&committed);
+                            return Ok(ToolOutput::error(format!(
+                                "Failed to delete {}: {}",
+                                rec.target_path.display(),
+                                e
+                            )));
+                        }
+                    }
+                    committed.push(rec);
+                    outcomes.push(("Deleted", rec.target_file.as_str()));
+                }
+                Some(content) => {
+                    if let Err(e) = atomic_write(&rec.target_path, content) {
+                        rollback(&committed);
+                        return Ok(ToolOutput::error(format!(
+                            "Failed to write patched content to {}: {}",
+                            rec.target_path.display(),
+                            e
+                        )));
+                    }
+                    observe_file(&rec.target_path);
+                    committed.push(rec);
+                    let action = if rec.disk_original.as_deref().unwrap_or("").is_empty() {
+                        "Created"
+                    } else {
+                        "Patched"
+                    };
+                    outcomes.push((action, rec.target_file.as_str()));
+                }
             }
+        }
+
+        if outcomes.len() == 1 {
+            let (action, target_file) = outcomes[0];
             return Ok(ToolOutput::success_with_summary(
-                format!("Deleted {} successfully via apply_patch.", target_file),
-                format!("Deleted {}", target_file),
+                format!("{} {} successfully via apply_patch.", action, target_file),
+                format!("{} {}", action, target_file),
             ));
         }
 
-        if let Err(e) = atomic_write(&target_path, &patched_content) {
-            return Ok(ToolOutput::error(format!("Failed to write patched content to {}: {}", target_path.display(), e)));
-        }
-        observe_file(&target_path);
-
-        let action = if original_content.is_empty() { "Created" } else { "Patched" };
+        let all_same_action = outcomes
+            .first()
+            .is_some_and(|(first, _)| outcomes.iter().all(|(a, _)| a == first));
+        let lead_verb = if all_same_action {
+            outcomes[0].0
+        } else {
+            "Patched"
+        };
+        let details = if all_same_action {
+            outcomes
+                .iter()
+                .map(|(_, f)| *f)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            outcomes
+                .iter()
+                .map(|(a, f)| format!("{} ({})", f, a.to_ascii_lowercase()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         Ok(ToolOutput::success_with_summary(
-            format!("{} {} successfully via apply_patch.", action, target_file),
-            format!("{} {}", action, target_file),
+            format!("{} {} files via apply_patch: {}.", lead_verb, outcomes.len(), details),
+            format!("{} {} files", lead_verb, outcomes.len()),
         ))
     }
 }
@@ -888,8 +1284,20 @@ mod tests {
         assert!(!run(delete).await.is_error);
         assert!(!ws.join("notes.txt").exists());
 
-        let two = "*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** Update File: b.py\n@@\n-x\n+y\n*** End Patch\n".to_string();
-        assert!(run(two).await.output.contains("one file at a time"));
+        let a_py = ws.join("a.py");
+        let old_py = ws.join("old.py");
+        fs::write(&a_py, "x = 1\n").unwrap();
+        fs::write(&old_py, "legacy = True\n").unwrap();
+        observe_file(&a_py);
+        observe_file(&old_py);
+        let multi_codex = "*** Begin Patch\n*** Update File: a.py\n@@\n-x = 1\n+x = 2\n*** Add File: sub/b.py\n+y = 42\n*** Delete File: old.py\n*** End Patch\n".to_string();
+        let multi_out = run(multi_codex).await;
+        assert!(!multi_out.is_error, "multi-file Codex patch must succeed: {}", multi_out.output);
+        assert!(multi_out.output.starts_with("Patched 3 files via apply_patch:"));
+        assert_eq!(fs::read_to_string(&a_py).unwrap(), "x = 2\n");
+        assert_eq!(fs::read_to_string(ws.join("sub/b.py")).unwrap(), "y = 42\n");
+        assert!(!old_py.exists());
+
         let moved = "*** Begin Patch\n*** Update File: calc.py\n*** Move to: other.py\n@@\n-x\n+y\n*** End Patch\n".to_string();
         assert!(run(moved).await.is_error);
         let _ = fs::remove_dir_all(&ws);
@@ -1297,12 +1705,17 @@ Hope this helps!
     }
 
     #[tokio::test]
-    async fn test_execute_rejects_multi_file_patches() {
-        let dir = unique_temp_dir("multi_file");
-        let target = dir.join("first.txt");
-        fs::write(&target, "alpha\nbeta\n").unwrap();
-
-        let multi_patch = "--- a/first.txt\n+++ b/first.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+BETA\n--- a/second.txt\n+++ b/second.txt\n@@ -1,1 +1,1 @@\n-foo\n+bar\n";
+    async fn test_execute_applies_multi_file_unified_patches_plain_and_git() {
+        let dir = unique_temp_dir("multi_file_ok");
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        let gone = dir.join("gone.txt");
+        fs::write(&first, "alpha\nbeta\n").unwrap();
+        fs::write(&second, "foo\n").unwrap();
+        fs::write(&gone, "bye\n").unwrap();
+        observe_file(&first);
+        observe_file(&second);
+        observe_file(&gone);
 
         let context = ToolContext {
             workspace_dir: dir.clone(),
@@ -1313,16 +1726,190 @@ Hope this helps!
             extra_dirs: Vec::new(),
         };
 
+        let plain_multi = "--- a/first.txt\n+++ b/first.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+BETA\n--- a/second.txt\n+++ b/second.txt\n@@ -1,1 +1,1 @@\n-foo\n+bar\n";
         let out = ApplyPatchTool
-            .execute(json!({ "patch": multi_patch, "file_path": "first.txt" }), &context)
+            .execute(json!({ "patch": plain_multi, "file_path": "." }), &context)
             .await
             .expect("execute must return ToolOutput");
+        assert!(!out.is_error, "multi-file plain unified diff must succeed: {}", out.output);
+        assert_eq!(out.output, "Patched 2 files via apply_patch: first.txt, second.txt.");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "alpha\nBETA\n");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "bar\n");
 
-        assert!(out.is_error, "multi-file patch must be rejected");
-        assert!(out.output.contains("Multi-file patches are not supported"));
-        assert_eq!(fs::read_to_string(&target).unwrap(), "alpha\nbeta\n");
+        let git_multi = "\
+diff --git a/first.txt b/first.txt
+index 1111111..2222222 100644
+--- a/first.txt
++++ b/first.txt
+@@ -1,2 +1,2 @@
+ alpha
+-BETA
++GAMMA
+
+diff --git a/nested/created.txt b/nested/created.txt
+new file mode 100644
+--- /dev/null
++++ b/nested/created.txt
+@@ -0,0 +1,2 @@
++hello
++world
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-bye
+";
+        let out2 = ApplyPatchTool
+            .execute(json!({ "patch": git_multi }), &context)
+            .await
+            .expect("execute must return ToolOutput");
+        assert!(!out2.is_error, "multi-file git diff must succeed: {}", out2.output);
+        assert!(out2.output.starts_with("Patched 3 files via apply_patch:"));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "alpha\nGAMMA\n");
+        assert_eq!(fs::read_to_string(dir.join("nested/created.txt")).unwrap(), "hello\nworld\n");
+        assert!(!gone.exists());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_execute_multi_file_patch_is_atomic_on_failure() {
+        let dir = unique_temp_dir("multi_file_atomic");
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        fs::write(&first, "alpha\nbeta\n").unwrap();
+        fs::write(&second, "actual\n").unwrap();
+        observe_file(&first);
+        observe_file(&second);
+
+        let context = ToolContext {
+            workspace_dir: dir.clone(),
+            yolo_mode: true,
+            yolo_all: false,
+            sudo_password: None,
+            allowed_commands: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+
+        let bad_second = "--- a/first.txt\n+++ b/first.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+BETA\n--- a/second.txt\n+++ b/second.txt\n@@ -1,1 +1,1 @@\n-nonexistent\n+bar\n";
+        let out = ApplyPatchTool
+            .execute(json!({ "patch": bad_second }), &context)
+            .await
+            .unwrap();
+        assert!(out.is_error, "mismatched second file must fail the whole call");
+        assert!(out.output.contains("second.txt"), "{}", out.output);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "alpha\nbeta\n", "first file must stay untouched");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "actual\n");
+
+        let unread = dir.join("unread.txt");
+        fs::write(&unread, "secret\n").unwrap();
+        let unread_patch = "--- a/first.txt\n+++ b/first.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+BETA\n--- a/unread.txt\n+++ b/unread.txt\n@@ -1,1 +1,1 @@\n-secret\n+changed\n";
+        let out2 = ApplyPatchTool
+            .execute(json!({ "patch": unread_patch }), &context)
+            .await
+            .unwrap();
+        assert!(out2.is_error, "unobserved second file must fail the whole call");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "alpha\nbeta\n", "first file must stay untouched");
+        assert_eq!(fs::read_to_string(&unread).unwrap(), "secret\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_security_guards_every_target_path() {
+        let dir = unique_temp_dir("multi_file_sec");
+        let ok = dir.join("ok.txt");
+        let hook = dir.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&ok, "a\n").unwrap();
+        fs::write(&hook, "#!/bin/sh\n").unwrap();
+        observe_file(&ok);
+        observe_file(&hook);
+
+        let context = ToolContext {
+            workspace_dir: dir.clone(),
+            yolo_mode: false,
+            yolo_all: false,
+            sudo_password: None,
+            allowed_commands: vec!["edit".to_string()],
+            extra_dirs: Vec::new(),
+        };
+
+        let sneaky = "*** Begin Patch\n*** Update File: ok.txt\n@@\n-a\n+b\n*** Update File: .git/hooks/pre-commit\n@@\n-#!/bin/sh\n+#!/bin/sh\necho pwn\n*** End Patch\n";
+        assert!(
+            ApplyPatchTool.needs_confirmation(&json!({ "patch": sneaky }), &context),
+            "protected second file must force confirmation even when edit is allowed"
+        );
+        let out = ApplyPatchTool.execute(json!({ "patch": sneaky }), &context).await.unwrap();
+        assert!(out.is_error, "protected second file must be refused");
+        assert_eq!(fs::read_to_string(&ok).unwrap(), "a\n", "first file must not be touched when second is refused");
+
+        let escape = "--- a/ok.txt\n+++ b/ok.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n--- a/../outside.txt\n+++ b/../outside.txt\n@@ -1,1 +1,1 @@\n-x\n+y\n";
+        assert!(
+            ApplyPatchTool.needs_confirmation(&json!({ "patch": escape }), &context),
+            "out-of-workspace second file must force confirmation"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_same_target_twice_and_concurrent_reverse_order_no_deadlock() {
+        let dir = unique_temp_dir("multi_file_locks");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+        fs::write(&b, "row1\nrow2\nrow3\nrow4\nrow5\n").unwrap();
+        observe_file(&a);
+        observe_file(&b);
+
+        let context = ToolContext {
+            workspace_dir: dir.clone(),
+            yolo_mode: true,
+            yolo_all: false,
+            sudo_password: None,
+            allowed_commands: Vec::new(),
+            extra_dirs: Vec::new(),
+        };
+
+        let dup_patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-line1\n+LINE1\n line2\n--- a/./a.txt\n+++ b/./a.txt\n@@ -4,2 +4,2 @@\n line4\n-line5\n+LINE5\n";
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ApplyPatchTool.execute(json!({ "patch": dup_patch }), &context),
+        )
+        .await
+        .expect("must not self-deadlock")
+        .unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "LINE1\nline2\nline3\nline4\nLINE5\n");
+
+        let p_ab = "--- a/a.txt\n+++ b/a.txt\n@@ -2,1 +2,1 @@\n-line2\n+LINE2\n--- a/b.txt\n+++ b/b.txt\n@@ -1,1 +1,1 @@\n-row1\n+ROW1\n";
+        let p_ba = "--- a/b.txt\n+++ b/b.txt\n@@ -5,1 +5,1 @@\n-row5\n+ROW5\n--- a/a.txt\n+++ b/a.txt\n@@ -4,1 +4,1 @@\n-line4\n+LINE4\n";
+        let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                ApplyPatchTool.execute(json!({ "patch": p_ab }), &context),
+                ApplyPatchTool.execute(json!({ "patch": p_ba }), &context),
+            )
+        })
+        .await
+        .expect("reverse-order concurrent multi-file patches must not deadlock");
+        let o1 = r1.unwrap();
+        let o2 = r2.unwrap();
+        assert!(!o1.is_error, "first concurrent patch failed: {}", o1.output);
+        assert!(!o2.is_error, "second concurrent patch failed: {}", o2.output);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "LINE1\nLINE2\nline3\nLINE4\nLINE5\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "ROW1\nrow2\nrow3\nrow4\nROW5\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacing_double_dash_with_double_plus_inside_hunk_is_not_split() {
+        let patch = "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n top\n--- old comment\n+++ new marker\n bottom\n";
+        let (is_error, result) = patch_file("dash_to_plus", "top\n-- old comment\nbottom\n", patch).await;
+        assert!(!is_error);
+        assert_eq!(result, "top\n++ new marker\nbottom\n");
     }
 
     async fn patch_file(name: &str, original: &str, patch: &str) -> (bool, String) {
