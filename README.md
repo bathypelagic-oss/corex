@@ -26,6 +26,7 @@
 - [Slash Commands](#slash-commands)
 - [Core Developer Tools](#core-developer-tools)
 - [Configuration Files](#configuration-files)
+- [Contributing](#contributing)
 - [License & Commercial Licensing](#license--commercial-licensing)
 
 ---
@@ -37,7 +38,7 @@
 - **`cx` / `corex`**: Autonomous coding and full-stack software development assistant with multi-turn reasoning, subagents, and fuzzy patching.
 - **`cxs` / `cx --fleet`**: Dedicated SysAdmin & Fleet automation console for remote VPS nodes and server clusters, featuring live SSH telemetries (CPU, RAM, Disk) and embedded interactive PTY terminal multiplexing.
 
-Unlike traditional terminal assistants built on Node.js or Python runtimes, Corex is engineered from the ground up in pure Rust. It starts in about 1.7 ms (`cx --version`), draws its first frame in about 11.6 ms, lists hundreds of saved sessions in ~7.7 ms, ships as one native binary per platform, and idles at about 17.5 MB of resident memory (see [Performance & Resource Footprint](#performance--resource-footprint) for the measurements).
+Unlike traditional terminal assistants built on Node.js or Python runtimes, Corex is engineered from the ground up in pure Rust. It starts in about 2.9 ms (`cx --version`), draws its first frame in about 12.0 ms, lists over a thousand saved sessions in ~15.9 ms, ships as one native binary per platform, and idles at about 17.5 MiB of resident memory (see [Performance & Resource Footprint](#performance--resource-footprint) for the measurements).
 
 > [!NOTE]
 > **Release Status:** Active Development (`v0.17.0`). Corex is moving quickly towards `v1.0` stabilization. APIs, internal interfaces, and CLI flags are continuously refined. Community feedback and contributions are welcome!
@@ -47,18 +48,18 @@ Unlike traditional terminal assistants built on Node.js or Python runtimes, Core
 ## Key Highlights
 
 - **Server & Fleet Automation (`cxs`):** Built-in remote VPS cluster management and SysAdmin console (`cxs` or `cx --fleet`). Inspect remote CPU/RAM/Disk metrics, broadcast commands across node clusters, and open interactive SSH sessions in an embedded terminal. Fleet mode drives the OpenSSH `ssh` client, which must be installed.
-- **Native Systems Architecture:** One native Rust binary per platform (9.7 – 15.8 MB) that needs no Node.js, Python or other runtime to run. On Linux it links dynamically against `libc`, `libm`, `libpthread`, `libdl` and `libutil`. Startup in about 1.7 ms, first interactive frame in about 11.6 ms, and about 17.5 MB of resident memory when idle, of which 2.8 MB is anonymous (heap and stacks).
-- **Multi-Provider Wire Protocols:** Native streaming adapters for DeepSeek V4.1, Google Gemini (Gemini 3.x Flash with Thought Signatures), Anthropic Claude (Opus, Sonnet and Haiku 5.5, and Fable 5.1, via `/v1/messages` SSE), OpenAI (`/chat/completions`, Responses API & o1/o3-mini reasoning effort), Azure AI Foundry, Groq, GitHub Models, OpenRouter, and Mistral AI.
+- **Native Systems Architecture:** One native Rust binary per platform (12.0 – 17.4 MB) that needs no Node.js, Python or other runtime to run. On Linux it links dynamically against `libc`, `libm`, `libpthread`, `libdl` and `libutil`. Startup in about 2.9 ms, first interactive frame in about 12.0 ms, and about 17.5 MiB of resident memory when idle, of which 2.9 MiB is anonymous (heap and stacks).
+- **Multi-Provider Wire Protocols:** Native streaming adapters for DeepSeek V4.1, Google Gemini (Gemini 3.x Flash with Thought Signatures), Anthropic Claude (Opus, Sonnet and Haiku 5.5, and Fable 5.1, via `/v1/messages` SSE), OpenAI (`/chat/completions`, Responses API & o1/o3-mini reasoning effort), Azure AI Foundry, Groq, GitHub Models, OpenRouter, Mistral AI, and NVIDIA NIM.
 - **Local Inference:** Direct integration with `llama-server` (llama.cpp, `http://127.0.0.1:8080/v1` by default) and `Ollama` (`http://127.0.0.1:11434/v1`, set with `--local-url`): prompts, code and responses stay on your machine and inference costs $0.00. Corex checks for a newer release at startup unless you turn it off with `--no-update-check` or `COREX_NO_UPDATE_CHECK=1` (see [Offline Sovereign Local LLM](#2-offline-sovereign-local-llm-air-gapped--private)).
 - **Mobile Vertical / Termux Responsive UX:** Auto-detection for Android Termux portrait screens, native tap-to-keyboard, non-overlapping 2-column status bar, and docked/compact modals for narrow terminals.
 - **Real-Time Prompt Queuing:** Type or paste follow-up prompts while the model is streaming responses. Queued items run sequentially without interrupting generation.
-- **Fuzzy Diff Patch Engine (`apply_patch`) & Inline Diffs:** Precise unified diff patching with whitespace tolerance, accurate line offset calculation, CRLF/LF line ending preservation, and inline coloured `+`/`-` diff previews when edits land (full patch with `Ctrl+O`).
-- **File Locks & Protected Paths:** File-level advisory concurrency locks (`file_lock.rs`) across parallel background tasks and processes, plus protection of sensitive files (SSH keys, GPG credentials, git configs) even in standard YOLO mode (`-y`; `--yolo-all` removes restrictions explicitly).
+- **Atomic Multi-File Diff Engine (`apply_patch`) & Live Telemetry Bar:** Single- and multi-file unified diffs and `*** Begin Patch` envelopes applied atomically with fuzzy whitespace tolerance, offset calculation, CRLF/LF preservation, live streaming byte/`+adds -dels` progress previews, and inline coloured `+`/`-` diffs (full patch with `Ctrl+O`).
+- **File Locks & Protected Paths:** File-level advisory concurrency locks (`file_lock.rs`) across parallel background tasks and processes, plus protection of sensitive paths (`.ssh`, `.gnupg`, `.corex`, `.git-credentials`, `.env`, `.aws/credentials`, `.docker/config.json`, `.kube/config`) even in standard YOLO mode (`-y`; `--yolo-all` removes restrictions explicitly).
 - **Session Audit Log (Opt-in) & Latency Telemetry:** Forensic logging of tool calls, shell commands, and LLM exchanges is disabled by default to avoid unnecessary disk writes; enable it with `COREX_FORENSIC_LOG=1` (plain-text log in `~/.corex/logs/corex-forensic-YYYY-MM-DD.log`, 7-day retention; pasted text is never written).
-- **Global & Workspace Personality (`SYSTEM.md`):** Loads every instruction file it finds (`~/.corex/SYSTEM.md`, `COREX.md`, `AGENTS.md`, `DEEPSEEK.md`, global first, then the workspace); `/memory list` shows which ones are in use.
+- **Global & Workspace Personality (`SYSTEM.md`):** Loads `~/.corex/SYSTEM.md` and `~/.corex/COREX.md` globally, then `.corex/SYSTEM.md`, `./COREX.md`, `./AGENTS.md`, and `./DEEPSEEK.md` from the workspace, plus private per-project notes in `~/.corex/state/projects/`; `/memory list` shows which ones are in use.
 - **Dynamic Subagents & Timers/Cron (`schedule`):** Free-form subagents with custom `define` types, `parallel` fan-out (up to 16 concurrent), live `send_message`/`inbox`, `fork`, per-subagent `model` overrides, and a docked `/agents` live inspector — plus persistent one-shot timers and 5-field UTC cron jobs (`schedule`).
 - **Native Windows Platform Parity:** Automatic shell selector (`pwsh` → `powershell.exe` → Git `bash.exe` → `cmd.exe`), Win32 clipboard/image paste, WinRT Toast notifications, and Named Pipe `corex-browser` bridge.
-- **Clipboard Integration:** Copies text through `wl-copy`, `xclip`/`xsel` or OSC 52, and pastes images, or copied image files, with `Ctrl+V` (as `[Image #N]`) for models that can see them. `Alt+V` pastes the text only. Code blocks copy with one click on `⧉ copy`, without the rail or the line breaks added to fit the screen.
+- **Clipboard Integration:** Copies text through `wl-copy`, `xclip`/`xsel`, `pbcopy`, Win32 clipboard, or OSC 52, and pastes images, or copied image files, with `Ctrl+V` (as `[Image #N]`) for models that can see them. `Alt+V` pastes the text only. Code blocks copy with one click on `⧉ copy`, without the rail or the line breaks added to fit the screen.
 - **KV Cache Preservation & Parallel Tool Execution:** Static mandates, skills and memory sit at the front of the prompt ahead of dynamic runtime context, tool definitions are sorted deterministically, HTTP connections are pooled with keep-alive, and independent tool calls run concurrently. `/stats` reports TTFT, turn duration, tool time and cache hit rate.
 - **Non-Blocking Authentication:** Silent AskPass integration for Linux `sudo`, git, and SSH commands, plus contextual non-intrusive provider auth.
 - **Model Context Protocol (MCP):** Supports both local stdio MCP servers and remote Streamable HTTP/SSE servers with `${ENV_VAR}` header expansion (e.g. Google Stitch, GitHub, Docker, databases).
@@ -71,33 +72,33 @@ Unlike traditional terminal assistants built on Node.js or Python runtimes, Core
 
 Corex is built with full optimization (`opt-level = 3`), Link-Time Optimization (`lto = "fat"`), a single codegen unit, `panic = "abort"` and stripped symbols. Startup connects MCP servers, checks for updates, and registers browser integration in background threads so the interactive TUI renders immediately. On Linux it returns freed memory to the OS after heavy turns (`malloc_trim`).
 
-### Measured footprint (Linux x86_64)
+### Measured footprint (Linux x86_64, `v0.17.0`)
 
 | Metric | Result |
 | :--- | :--- |
-| **Binary size** | 15,762,376 bytes (15.76 MB) |
-| **Download** (`.tar.gz`, `cx` + `corex`) | ~13.7 MB |
-| **Startup**, `cx --version` | median 1.7 ms (min 1.5, max 2.3; 50 runs) |
-| **First frame** of the interactive TUI | median 11.6 ms (min 11.2, max 12.0; 10 runs) |
-| **Session listing**, `cx -l` (450+ sessions) | median 7.7 ms (min 7.4, max 7.9; 10 runs) |
-| **Resident memory**, TUI idle | 17.5 MB, of which 2.8 MB anonymous (heap and stacks); peak 17.5 MB |
-| **CPU**, TUI idle | 0.00% over 10 s |
+| **Binary size** | 17,388,336 bytes (17.39 MB) |
+| **Download** (`.tar.gz`, `cx` + `corex`) | 15.18 MB |
+| **Startup**, `cx --version` | median 2.9 ms (min 2.0, max 4.9; 50 runs) |
+| **First frame** of the interactive TUI | median 12.0 ms (min 10.4, max 16.4; 10 runs) |
+| **Session listing**, `cx -l` (1,166 sessions) | median 15.9 ms (min 15.5, max 152.2; 10 runs) |
+| **Resident memory**, TUI idle | 17.5 MiB (17,960 KiB), of which 2.9 MiB (2,952 KiB) anonymous (heap and stacks); peak 17.5 MiB |
+| **CPU**, TUI idle | 0.10% over 10 s |
 | **Linking** | Dynamic: `libc`, `libm`, `libpthread`, `libdl` and `libutil`. The official Linux builds are linked against glibc 2.17 with `cargo-zigbuild` and run on Debian, Ubuntu, Linux Mint and Fedora out of the box. |
 
-### Release archives by platform (`v0.14.0`)
+### Release archives by platform (`v0.17.0`)
 
-| Platform | Archive | Notes |
-| :--- | ---: | :--- |
-| Linux x86_64 | 13.23 MB | glibc 2.17 or newer |
-| Linux ARM64 | 12.38 MB | glibc 2.17 or newer |
-| macOS Apple Silicon | 10.20 MB | |
-| macOS Intel | 11.13 MB | |
-| Windows x86_64 | 11.02 MB | |
-| Android Termux (aarch64) | 10.95 MB | |
+| Platform | Binary (`cx`) | Archive | Notes |
+| :--- | ---: | ---: | :--- |
+| Linux x86_64 | 17.39 MB | 15.18 MB | glibc 2.17 or newer |
+| Linux ARM64 | 15.00 MB | 14.18 MB | glibc 2.17 or newer |
+| macOS Apple Silicon | 12.02 MB | 11.92 MB | |
+| macOS Intel | 13.84 MB | 13.01 MB | |
+| Windows x86_64 | 14.10 MB | 13.32 MB | |
+| Android Termux (aarch64) | 13.65 MB | 12.80 MB | |
 
-Sizes are in MB of 1,000,000 bytes (each archive bundles `cx` and `corex`).
+Sizes are in MB of 1,000,000 bytes (each release archive bundles `cx` and `corex`).
 
-*Methodology:* Measured on 2026-11-25 on an AMD Ryzen 5 7430U, Linux 7.3.4 (CachyOS), with a `v0.15.0` x86_64 release build (`cx -l` was measured against a live store of 450+ saved sessions using the sidecar index). The TUI ran on a pseudo-terminal with an empty `HOME` and no API key, and sat idle with no input. Reproduce the Linux figures with [`scripts/benchmark.sh`](scripts/benchmark.sh) (`./scripts/benchmark.sh path/to/cx` measures any binary). The run-time measurements were taken on Linux x86_64 only.
+*Methodology:* Measured on 2026-12-28 on an AMD Ryzen 5 7430U, Linux 7.3.9 (Arch Linux), with the official `v0.17.0` x86_64 release binary (`cx -l` was measured against a live store of 1,166 saved sessions using the sidecar index). The TUI ran on a pseudo-terminal with an empty `HOME` and no API key, and sat idle with no input. Reproduce the Linux figures with [`scripts/benchmark.sh`](scripts/benchmark.sh) (`./scripts/benchmark.sh path/to/cx` measures any binary). The run-time measurements were taken on Linux x86_64 only.
 
 *Not measured in the static benchmark:* memory while streaming a model response, the footprint of other tools, and run-time behaviour on macOS, Windows, ARM64 and Android.
 
@@ -122,7 +123,7 @@ Corex supports three unified execution paradigms:
 ```
 
 ### 1. Frontier Cloud Matrix
-- **Providers:** DeepSeek (`deepseek-flash`, `deepseek-v4-pro`), Google Gemini (`gemini-3.5-flash-lite`, `gemini-3.5-flash`, `gemini-3.8-flash`), Anthropic (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-1`), OpenAI (`o1`, `o3-mini`, `gpt-4o`, `gpt-4o-mini`), Azure AI Foundry (GPT-5/6, o-series & DeepSeek deployments), Groq (Llama 3.3 70B, Llama 3.1 8B, DeepSeek R1 70B), OpenRouter, Mistral AI (`codestral-latest`, `mistral-large-latest`), GitHub Models, and NVIDIA NIM (an empty entry on purpose: you list in `settings.json` the models you want from the catalog at [build.nvidia.com/models](https://build.nvidia.com/models)).
+- **Providers:** DeepSeek (`deepseek-flash`, `deepseek-v4-pro`), Google Gemini (`gemini-3.5-flash-lite`, `gemini-3.5-flash`, `gemini-3.8-flash`, `gemini-flash-latest`), Anthropic (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-1`), OpenAI (`gpt-4o`, `gpt-4o-mini`, `o3-mini`, `o1`), Groq (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`), OpenRouter (`openai/gpt-4o`, `deepseek/deepseek-chat`, `meta-llama/llama-3.3-70b-instruct`), Mistral AI (`codestral-latest`, `mistral-large-latest`), GitHub Models (`gpt-4o`, `gpt-4o-mini`, `o3-mini`), Azure AI Foundry (empty by default: configure your Foundry `base_url` and deployed `GPT-5/6`, o-series, or DeepSeek models in `settings.json`), and NVIDIA NIM (empty on purpose: list the models you want from [build.nvidia.com/models](https://build.nvidia.com/models) in `settings.json`).
 - **Behavior:** High-throughput streaming with Google thought signatures, adaptive reasoning effort, and transparent multi-turn tool calling.
 - **Best For:** Heavy architectural refactoring, full-stack implementations, and complex reasoning tasks.
 
@@ -151,7 +152,7 @@ Corex ships as a single native binary, so there is no runtime to install and no 
 | **Windows** | x86_64 (`x86_64-pc-windows-msvc`) |
 | **Android** | aarch64 via Termux |
 | **Terminal** | Unicode and 256-color support; mouse reporting and bracketed paste are used when the terminal offers them |
-| **Disk** | The binary is 9.8 – 14.6 MB and the release archive 9.7 – 12.7 MB, plus `~/.corex` for configuration and logs |
+| **Disk** | The binary is 12.0 – 17.4 MB and the release archive 11.9 – 15.2 MB, plus `~/.corex` for configuration and logs |
 
 Everything below is optional and only needed for the feature you want to use:
 
@@ -274,6 +275,12 @@ export MISTRAL_API_KEY="your-mistral-key"
 
 # GitHub Models
 export GITHUB_TOKEN="ghp_your-github-token"
+
+# OpenRouter
+export OPENROUTER_API_KEY="sk-or-your-openrouter-key"
+
+# Azure AI Foundry
+export AZURE_AI_API_KEY="your-azure-foundry-key"
 
 # NVIDIA NIM (build.nvidia.com)
 export NVIDIA_API_KEY="nvapi-your-nvidia-key"
@@ -420,37 +427,39 @@ Within the interactive TUI, type `/` to access built-in commands:
 | Command | Description |
 | :--- | :--- |
 | `/fleet` / `/sysadmin` / `/vps` | Open interactive Fleet dual-pane console: select remote VPS nodes, view metrics & attach PTY. |
-| `/export [md\|txt\|html] [full]` | Save the chat to `~/.corex/exports/<project>/` (or `exports_dir`) as Markdown, text or an HTML page to print to PDF. |
-| `/model` (alias `/models`) | Master-detail catalog: select provider/model (DeepSeek, Gemini, Claude, OpenAI, Groq, Local) & tune CoT sliders. |
-| `/settings` | Tabbed settings panel (`Model & Context`, `Interface & Alerts`, display presets `minimal`/`balanced`/`full`/`custom`, edit diff viewer, mouse capture, tool logs, and thinking display). |
+| `/export [md\|txt\|html] [full] [path]` | Save the chat to `~/.corex/exports/<project>/` (or `exports_dir`) as Markdown, text or an HTML page to print to PDF. |
+| `/model` (alias `/models`) | Master-detail catalog: select provider/model (DeepSeek, Gemini, Claude, OpenAI, Groq, Mistral, OpenRouter, GitHub, NVIDIA NIM, Azure Foundry, Local) & tune CoT/temperature settings. |
+| `/settings` (alias `/config`) | Tabbed settings panel (`Display`, `Model & Context`, `Interface & Alerts`: display presets `minimal`/`balanced`/`full`/`custom`, tool logs, edit diff viewer, thinking display, context limit, auto-compact, wheel acceleration, and notifications). |
 | `/agents` (aliases `/agent`, `/subagents`) | Live 4 Hz subagent inspector panel (`list`, `status <id\|#n>`, `cancel <id\|all>`, `send <id> <msg>`, `defs`) with `↑↓`, `Enter`, `k` cancel, `m` message, and `a` active filter. |
 | `/btw <question>` / `/btw copy` | Ask an ephemeral side question without mutating chat history or breaking the KV prefix cache. |
-| `/context-limit [auto\|128k\|256k\|512k]` | Cap the context sent per request below the model's full window. |
+| `/context-limit [auto\|128k\|256k\|512k\|1m]` | Cap the context sent per request below the model's full window. |
 | `/server-tools [on\|off]` | Let `deepseek-flash` run DeepSeek's server-side web search and URL reading inside reasoning. |
 | `/browser [status\|repair]` | Inspect Corex Browser Bridge status (detected browsers, installed extension version, native host manifest, live socket) or repair the native host link. |
 | `/key [api_key]` (alias `/auth`) | Set or replace the API key of the active provider; without an argument it opens the credentials dialog. |
-| `/balance` | Check current account credits asynchronously, plus what the current session has spent (`/wallet`). |
+| `/balance` (alias `/wallet`) | Check current account credits asynchronously, plus what the current session has spent. |
 | `/fim <file>` | Fill-in-the-Middle code completion at cursor location. |
 | `/local <prompt>` | Query local offline LLM directly ($0.00 cost) or check status (`/local status`). |
-| `/web <query>` | Query the live internet via autonomous web search engine (`/search`). |
+| `/web <query>` (alias `/search`) | Query the live internet via autonomous web search engine. |
 | `/fetch <url>` | Fetch a web page as Markdown. |
-| `/yolo` | Toggle automatic tool approval (`/yolo [on \| off \| all]`). |
+| `/yolo` | Toggle automatic tool approval (`/yolo [on \| normal \| all \| off]`). |
+| `/sudo [clear]` | Manage or clear the cached ephemeral `sudo` password for the current session. |
 | `/plan` | Enter read-only architectural planning mode. |
-| `/prefix <text>` | Enforce specific response prefixes for strict formatting. |
-| `/chat` / `/resume` | List, save, resume or delete conversation sessions (`/chat list\|save\|resume\|delete\|new`). |
+| `/prefix [text\|clear]` | Enforce specific response prefixes for strict formatting. |
+| `/chat` (alias `/sessions`) / `/resume` | List, save, resume or delete conversation sessions (`/chat list\|save\|resume\|delete\|new`). |
 | `/new` | Start a fresh chat session. |
 | `/save <tag>` | Save a checkpoint of the current session. |
 | `/fork [tag]` | Fork the current conversation into an independent session branch, leaving the original untouched. |
 | `/rewind` | Go back to any earlier message: rewind the conversation, revert the agent's file edits since then, or both. |
 | `/compact` / `/compress` | Compress session context to conserve token limits. |
 | `/memory [list\|show\|add\|reload]` | List the instruction files in the prompt, show the memory block, save a note (`~/.corex/COREX.md`, or private to the project with `--project`), or reload them after editing. The model can save notes too with `save_memory`, after your approval. |
-| `/directory [add\|show]` | Let the agent read directories outside the workspace without confirmation, for this session (alias `/dir`). |
+| `/directory [add\|show]` (alias `/dir`) | Let the agent read directories outside the workspace without confirmation, for this session. |
 | `/mcp` | Interactive Model Context Protocol server catalog for local stdio and remote HTTP/SSE servers (`/mcp status`, `/mcp catalog`, `/mcp add`, `/mcp remove`, `/mcp on\|off\|toggle`, `/mcp reload`). |
-| `/tasks` | Manage background tasks (`list`, `status`, `kill`, `send`). |
+| `/tasks` (alias `/background`) | Manage background tasks (`list`, `status`, `kill`, `send`). |
 | `/stats` (alias `/context`) | View session token metrics, TTFT, turn/tool timings, KV Cache hit rate and the context in use. `/stats full` (or `/context`) adds the window source, history cap and where to change them. |
-| `/info` | Display system telemetry, version, and links. |
+| `/logs` | Expand or collapse full tool logs, commands, and diff previews (same as `Ctrl+O`). |
+| `/info` (aliases `/about`, `/credits`) | Display system telemetry, version, and links. |
 | `/update` | Check for updates or apply in-place atomically (`/update apply` / `/update force`). |
-| `/mouse` | Toggle mouse reporting: wheel and drag, or the terminal's native touch. |
+| `/mouse` | Toggle mouse reporting (`F2`): wheel and drag, or the terminal's native touch. |
 | `/keyboard` | Pause the mouse so the next tap raises the keyboard (Termux). |
 | `/clear` | Clear the terminal viewport. |
 | `/help` | Display shortcuts and usage guidelines. |
@@ -462,17 +471,17 @@ Within the interactive TUI, type `/` to access built-in commands:
 
 Corex exposes native tools directly to the reasoning engine:
 
-- **`apply_patch`:** Atomic unified diff patch tool with fuzzy whitespace tolerance, offset calculation, and CRLF/LF line ending preservation.
-- **File System:** `read_file`, `write_file`, `edit`, `list_directory`, `glob`, and `grep`.
+- **`apply_patch`:** Atomic single- and multi-file unified diff & `*** Begin Patch` patch tool with fuzzy whitespace tolerance, offset calculation, pre-flight validation, and CRLF/LF line ending preservation.
+- **File System:** `read_file` (with byte-offset paging via `content_offset`), `read_many_files`, `write_file`, `edit` (single and atomic multi-edit via `edits`), `list_directory`, `glob`, and `grep_search` (alias `grep`).
 - **`run_shell_command`:** Sandboxed shell execution with safety checks, adaptive background detachment, and sudo AskPass.
 - **`manage_task`:** Unified non-blocking manager for background shell PIDs, `sub_...` subagents, and `sched_...` schedules (`list`, `status`, `kill`, `send_input`, `snapshot`) with disk logs (`~/.corex/logs/tasks/`), incremental deltas, and waiting-for-input alerts.
 - **`schedule`:** Native persistent one-shot timers (`duration_seconds`, optional `timer_condition`) and 5-field UTC cron jobs (`cron_expression`, `max_iterations`, `is_daemon`) persisted in `~/.corex/state/schedules.json`.
 - **`search_sessions`:** Full-text case-insensitive search across saved normal and Fleet sessions with workspace filtering, hit-count/recency ranking, and UTF-8-safe snippets.
-- **`web_search` & `web_fetch`:** Live search engine integration and clean HTML-to-markdown extraction (free SSRF-checked direct HTTP before falling back to paid DeepSeek Fetch).
+- **`web_search` & `web_fetch`:** Live web and DeepSeek Image Search (`text`, `text_to_image`, `image_to_image`) plus clean HTML-to-markdown extraction (free SSRF-checked direct HTTP before falling back to paid DeepSeek Fetch).
+- **`browser`:** Native Chromium tab automation via Corex Browser Bridge (snapshots, click, type, forms, file uploads, screenshots).
 - **`subagent`:** Dynamic subagents without fixed roles (`define`, `agents`, `parallel`, `send_message`, `inbox`, `fork`, `model`) supporting up to 16 concurrent subagents, custom capability flags, context isolation, recursion depth enforcement (`MAX_SUBAGENT_DEPTH = 2`), and reactive completion notifications.
 - **`diagnostics`:** Auto-detects and runs native project type-checkers (`cargo check`, `tsc --noEmit`, `pyright`, `go vet`) returning concise file:line:col errors and warnings.
-- **`write_todos`:** Multi-step autonomous task tracking and verification.
-- **Persistent Memory:** Context retention across runs via `~/.corex/COREX.md` (global), `./COREX.md` / `./AGENTS.md` (project) and private per-project notes in `~/.corex/projects/`.
+- **Workflow, Memory & Config:** `write_todos` (multi-step task tracking), `ask_user` (interactive questions), `activate_skill` (procedural skills), `corex_settings` (safe settings inspection/updates), and `save_memory` (persistent notes in `~/.corex/COREX.md` or private per-project notes in `~/.corex/state/projects/`).
 
 ---
 
@@ -485,19 +494,19 @@ Configuration and logs are stored globally in `~/.corex/` and can be overridden 
 | `~/.corex/fleet.toml` | Global Fleet configuration: VPS nodes, clusters, SSH keys, jump hosts, and command whitelist. |
 | `.corex/fleet.toml` | Workspace-level Fleet nodes and clusters for project-specific infrastructure. It replaces the global file while present, but its `safe_commands`/`dangerous_commands` are ignored (the global lists apply) and every command or status probe on its servers asks for confirmation, since the file arrives with the repository. |
 | `~/.corex/SYSTEM.md` | Global AI personality, operational rules, and behavioral guidelines injected into all sessions. |
+| `~/.corex/COREX.md` | Global saved notes written by `/memory add` and `save_memory`, loaded after `~/.corex/SYSTEM.md`. |
 | `.corex/SYSTEM.md` | Workspace-level AI instructions and coding constraints (`COREX.md`, `AGENTS.md` and `DEEPSEEK.md` at the project root are loaded too, in that order). |
 | `~/.corex/settings.json` | Global settings: provider, base URLs, default model, allowed commands, MCP servers, and global lifecycle `hooks` (`pre_tool_use`, `post_tool_use`, `on_stop`). Only values that differ from the defaults are written. |
 | `.corex/commands/*.md` / `~/.corex/commands/*.md` | Custom slash commands: any Markdown template with optional `description:` frontmatter and `$ARGUMENTS` appears automatically in the `/` menu. |
 | System keyring | API keys, in the `corex` / `credentials` entry (GNOME Keyring or KWallet through Secret Service, macOS Keychain, Windows Credential Manager). |
-| `~/.corex/credentials.json` | API keys where no keyring answers (SSH, servers, Termux, containers) or with `COREX_KEYRING=0`. Mode 600. |
+| `~/.corex/state/credentials.json` | API keys where no keyring answers (SSH, servers, Termux, containers) or with `COREX_KEYRING=0`. Mode 600. |
 | `.corex/settings.json` | Project-level workspace settings overrides (secrets automatically stripped before git). |
 | `~/.corex/flash_settings.json` | CoT reasoning depth configuration for Flash. |
 | `~/.corex/pro_settings.json` | Deep reasoning configuration for Pro. |
-| `~/.corex/state/` | Structured runtime state: saved sessions, `subagents.json`, `agents.json`, `schedules.json`, `tasks.json`, `mode.json` (per-directory mode), and session lock files. |
-| `~/.corex/cache/` | Cached metadata such as reasoning cache and update check cache. |
-| `~/.corex/runtime/` | Ephemeral runtime files (lock/askpass staging directories). |
-| `~/.corex/logs/` | Task logs (`~/.corex/logs/tasks/`) and optional daily forensic audit logs (when `COREX_FORENSIC_LOG=1`, 7-day retention). |
-| `~/.corex/locks/` | Advisory per-path concurrency file locks (`<hash>.lock`). |
+| `~/.corex/state/` | Structured runtime state: `sessions/`, `fleet_sessions/`, `projects/<workspace>/` (`MEMORY.md`, `state.json`, `mode.json`), `credentials.json`, `history`, `subagents.json`, `agents.json`, `schedules.json`, `tasks.json`, and session lock files. |
+| `~/.corex/cache/` | Cached metadata such as `reasoning_cache.json` and `update_check.json`. |
+| `~/.corex/runtime/` | Ephemeral runtime files: advisory per-path file locks (`runtime/locks/<hash>.lock`) and `askpass` staging files. |
+| `~/.corex/logs/` | Task logs (`~/.corex/logs/tasks/`), subagent logs (`~/.corex/logs/subagents/`), and optional daily forensic audit logs (when `COREX_FORENSIC_LOG=1`, 7-day retention). |
 
 Corex reads only `.corex/` and `~/.corex/`. It never reads `~/.gemini` or `~/.deepseek`, so it can run next to Gemini CLI or deepseek-cli without sharing their settings or instructions.
 
@@ -507,13 +516,13 @@ Corex sizes its limits from the active model's context window instead of a fixed
 
 | Setting (`settings.json`) | Default | Meaning |
 | :--- | :--- | :--- |
-| `context_window_tokens` | What the provider reports for the model; else a default by provider: DeepSeek and Google 1,000,000; Anthropic 200,000; OpenAI, GitHub Models, Groq, OpenRouter, Mistral and custom endpoints 128,000; local 24,000 | Context window of the active model. Set it when your model differs and the provider does not say. |
-| `compact_threshold_tokens` | 80% of the window | Prompt size that triggers auto-compaction. |
+| `context_window_tokens` | What the provider reports for the model; else a default by provider: DeepSeek and Google 1,000,000; Anthropic 200,000; OpenAI, GitHub Models, Groq, OpenRouter, Mistral, Azure AI Foundry and custom endpoints 128,000; local 24,000 | Context window of the active model. Set it when your model differs and the provider does not say. |
+| `compact_threshold_tokens` | 80% of the window (on DeepSeek, capped at 320,000 for `deepseek-flash` and 160,000 for `deepseek-v4-pro` unless `context_window_tokens` or `/context-limit` is set) | Prompt size that triggers auto-compaction. |
 | `history_token_limit` | 90% of the window, never below the compaction threshold | Above this, the oldest turns are dropped from a request. |
 
-When you pick a model, Corex asks its provider for the window in the background (DeepSeek, Anthropic, Google, OpenRouter, Groq, Mistral and OpenAI-compatible servers that list it; OpenAI and GitHub Models do not report one). Order of precedence: `context_window_tokens`, then a `context_window` on the model in your `providers` list, then what the provider reported, then the default above. Anthropic's answer is capped at 200,000, since the 1M window needs a beta header Corex does not send.
+When you pick a model, Corex asks its provider for the window in the background (DeepSeek, Anthropic, Google, OpenRouter, Groq, Mistral and OpenAI-compatible servers that list it; OpenAI, GitHub Models and Azure AI Foundry do not report one). Order of precedence: `context_window_tokens`, then a `context_window` on the model in your `providers` list, then what the provider reported, then the default above. Anthropic's answer is capped at 200,000, since the 1M window needs a beta header Corex does not send.
 
-The status bar shows the share of the window in use (`~13%`) and turns yellow once the prompt passes the auto-compact limit. The size is the prompt size the API reported for the last request plus an estimate of what was added since. `/stats full` (or `/context`) lists the limits in force and where the window comes from, and the compaction notice says at how many tokens it ran.
+The status bar shows the share of the window in use (`ctx 13%`) and turns yellow once the prompt passes the auto-compact limit. The size is the prompt size the API reported for the last request plus an estimate of what was added since. `/stats full` (or `/context`) lists the limits in force and where the window comes from, and the compaction notice says at how many tokens it ran.
 
 Earlier versions saved `"compact_threshold_tokens": 95000` to `settings.json`; that exact value is treated as unset. Use `95001` to keep a threshold that low.
 
@@ -537,9 +546,15 @@ Earlier versions saved `"compact_threshold_tokens": 95000` to `settings.json`; t
 | `--no-local` | Disable local SLM override for a single run. |
 | `--balance` | Query DeepSeek account balance non-interactively and exit. |
 | `COREX_HOME` | Override `~/.corex` to isolate settings, credentials and sessions per instance. |
-| `COREX_KEYRING=0` | Keep API keys in `~/.corex/credentials.json` instead of the system keyring. |
+| `COREX_KEYRING=0` | Keep API keys in `~/.corex/state/credentials.json` instead of the system keyring. |
 | `COREX_FORENSIC_LOG=1` | Opt-in to writing the session audit log in `~/.corex/logs/` (disabled by default since `v0.16.0`). |
 | `COREX_NOTIFY=0` | Disable terminal (OSC 9 + BEL) and desktop notifications when Corex finishes a long turn or asks for approval. |
+
+---
+
+## Contributing
+
+Contributions, bug reports, and feature proposals are welcome. See **[CONTRIBUTING.md](CONTRIBUTING.md)** for development setup, workspace crate layout, CI checks, and pull request guidelines.
 
 ---
 

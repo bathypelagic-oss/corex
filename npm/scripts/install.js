@@ -7,7 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
-const VERSION = 'v0.15.0';
+const VERSION = 'v0.17.0';
 const REPO = 'bathypelagic-oss/corex';
 
 const PLATFORM_MAP = {

@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an improvement, new provider, tool, or workflow for Corex
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or problem would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working in `cx` or `cxs`.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional notes on existing workarounds or trade-offs.
+    validations:
+      required: false

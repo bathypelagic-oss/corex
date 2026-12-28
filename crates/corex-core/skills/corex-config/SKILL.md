@@ -30,7 +30,7 @@ Corex uses a clear, human-readable hierarchy of configuration files in **TOML** 
 |**`.corex/SYSTEM.md`** *(+ `./COREX.md`, `./AGENTS.md`, `./DEEPSEEK.md`)* | **Project Local** | Markdown | **Project Instructions**: repository-specific architecture, build commands, and rules. |
 |**`~/.corex/fleet.toml`** *(or `.corex/fleet.toml`)* | **Global or Local** | TOML | **Remote Fleet & Allowed Commands**: SSH server inventory, `safe_commands` (auto-approved commands), and `dangerous_commands`. A workspace `.corex/fleet.toml` only contributes servers: its command lists are ignored and its servers always ask before Corex reaches them. |
 |**`~/.corex/settings.json`** | **Global** | JSON | **Corex Engine Settings**: active model and provider, reasoning effort, temperature, YOLO mode default, allowed commands. Only values that differ from the defaults are written. |
-|**System keyring** (`corex` / `credentials`) | **Global** | JSON secret | **API keys**: kept in GNOME Keyring/KWallet (Secret Service), macOS Keychain or Windows Credential Manager. Where no keyring answers, or with `COREX_KEYRING=0`, they go to `~/.corex/credentials.json` (mode 600). Never edit or print them; to change a key the user runs `/key`. |
+|**System keyring** (`corex` / `credentials`) | **Global** | JSON secret | **API keys**: kept in GNOME Keyring/KWallet (Secret Service), macOS Keychain or Windows Credential Manager. Where no keyring answers, or with `COREX_KEYRING=0`, they go to `~/.corex/state/credentials.json` (mode 600). Never edit or print them; to change a key the user runs `/key`. |
 |**`~/.corex/exports/`** | **Global** | Folder | **Exported chats**: what `/export` writes, one folder per project. Moved elsewhere with `exports_dir` in `settings.json` (see section 3). |
 |**`~/.ssh/config`** | **System** | OpenSSH | Fallback server discovery for Fleet mode. |
 
@@ -70,7 +70,7 @@ Corex's memory is the set of instruction files you write, plus the notes saved w
 4. `./COREX.md`
 5. `./AGENTS.md`
 6. `./DEEPSEEK.md`
-7. `~/.corex/projects/<workspace path>/MEMORY.md` (private project notes, never inside the repository)
+7. `~/.corex/state/projects/<workspace path>/MEMORY.md` (private project notes, never inside the repository)
 
 Project files are read from the directory where `cx` was started, not from parent directories. Each file is capped at 20,000 bytes.
 
@@ -79,7 +79,7 @@ Project files are read from the directory where `cx` was started, not from paren
 |`/memory` or `/memory list` | See which files are loaded, their size, and whether one was truncated |
 |`/memory show` | See the exact memory block the model receives |
 |`/memory add <text>` | Save `- <text>` to `~/.corex/COREX.md` (personal, applies in every project) and reload |
-|`/memory add --project <text>` | Save it to the private notes of this project (file 8), outside the repository |
+|`/memory add --project <text>` | Save it to the private notes of this project (file 7), outside the repository |
 |`/memory reload` (alias `refresh`) | Reload instruction files into the session immediately (otherwise pinned per session to preserve the KV cache) |
 
 `/memory add` and `save_memory` never write into the repository: personal notes go to `~/.corex/COREX.md` and project notes to the private file, as in deepseek-cli. Rules the team should share belong in `AGENTS.md` / `COREX.md`, edited by hand and committed. Keep `~/.corex/SYSTEM.md` for what you write by hand. The files stay plain Markdown, so you can always open them to review or delete what was added.
@@ -193,7 +193,7 @@ Your messages are labelled with the login of the machine (`$USER`) and drawn in 
 When the user asks to change their name or the colour of their messages, edit these keys in `~/.corex/settings.json` (keep the other keys as they are) and tell them to restart `cx`: settings are read at startup.
 
 ### Images sent to the model (`recent_images`)
-Screenshots stay in the session (saved as files under `~/.corex/sessions/images/<session id>/`), but each request only carries the newest ones: 3 by default. An older image goes as a note with the path of its saved file, and the agent can look at it again with `read_file` on that path when the user asks about it. Set `"recent_images": 5` (any number) in `~/.corex/settings.json` or a project `.corex/settings.json` to change it, or `0` to send every image as before.
+Screenshots stay in the session (saved as files under `~/.corex/state/sessions/images/<session id>/`), but each request only carries the newest ones: 3 by default. An older image goes as a note with the path of its saved file, and the agent can look at it again with `read_file` on that path when the user asks about it. Set `"recent_images": 5` (any number) in `~/.corex/settings.json` or a project `.corex/settings.json` to change it, or `0` to send every image as before.
 
 ### How much context each request carries (`context_limit_tokens`, `compact_model`, `max_output_tokens`, `max_turns_per_prompt`)
 Every agent step resends the conversation. On DeepSeek, auto-compaction triggers at **320k tokens** on `deepseek-flash` and **160k tokens** on `deepseek-v4-pro` by default (other 1M models such as Gemini compact at 80% / ~800k). `/context-limit 256k` (or `128k`, `512k`, `1m`, any number of at least 32k, `auto` to remove it) caps what each request sends and compacts at 80% of that cap. It never raises a model's own window, and it is saved as `"context_limit_tokens"` in `~/.corex/settings.json`. Set `"compact_model"` (for example `"deepseek-flash"`) to route compaction summaries through a faster/cheaper model on the same provider (ignored when using a local LLM so private sessions never leak to cloud APIs). Optional `"max_output_tokens"` overrides the per-turn output cap, and `"max_turns_per_prompt"` (default `0`, unlimited; set a positive number to pause long autonomous tool loops) limits turns per prompt. For deep debug traces, forensic logs are off by default and can be enabled with `COREX_FORENSIC_LOG=1`. `/context-limit` alone shows the current values; `/context` shows the window in use, breakdown by category, and active `compact_model`.

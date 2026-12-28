@@ -44,27 +44,27 @@ description: >-
 
 **Corex** (invoked as **`cx`**) is the ultra-fast, native Rust autonomous AI terminal agent for **DeepSeek, Gemini, Claude, OpenAI, Groq, Mistral & Local LLMs**.
 
-It is a **ground-up rewrite** of previous TypeScript/Node.js CLIs — a standalone static binary with:
+It is a **ground-up rewrite** of previous TypeScript/Node.js CLIs — a single native Rust binary per platform with:
 
-- **100% pure Rust** — single binary, <10ms startup, ~11.9MB RAM idle (~2.2MB Heap)
-- **Multi-Provider Support** — DeepSeek V4.1, Gemini 3.x/2.5, Claude 3.7/3.5, OpenAI, Groq, Mistral, OpenRouter
-- **100% Offline Local LLM** — llama.cpp / Ollama on :8080 at $0.00 cost
+- **100% pure Rust** — single native binary (`12.0 – 17.4 MB`), ~2.9 ms CLI startup, ~12.0 ms first TUI frame, and ~17.5 MiB idle RSS (~2.9 MiB anonymous heap/stacks) on Linux x86_64
+- **Multi-Provider Support** — DeepSeek V4.1, Gemini 3.x, Claude 5.5 / Fable 5.1, OpenAI, Groq, Mistral, OpenRouter, GitHub Models, Azure AI Foundry, NVIDIA NIM
+- **100% Offline Local LLM** — `llama-server` (`http://127.0.0.1:8080/v1`) or `Ollama` (`http://127.0.0.1:11434/v1` via `--local-url`) at $0.00 cost
 - **DeepSeek V4.1 & Multi-Model CoT** — Flash + Pro with reasoning depth tuning
-- **96%+ KV cache hit rate** — up to 90% API cost reduction
-- **`apply_patch`** — atomic unified-diff patching with fuzzy whitespace tolerance
-- **Forensic telemetry** — TTFT, tokens/sec, USD cost per turn
-- **Silent sudo / 0ms AskPass** — native non-blocking auth
-- **MCP support** — connect external tools, databases, GitHub, Docker
-- **Browser control** — works in tabs of your own browser through the [Corex Browser Bridge](https://chromewebstore.google.com/detail/pgbencaoenigjeekljfindfeaolenaip) extension (Linux and macOS)
-- **Copy & export** — `⧉ copy` on every code block, `/export` to Markdown, text or HTML in `~/.corex/exports/`
+- **KV cache preservation** — static prefix ordering, deterministic tool schemas, and live cache-hit reporting in `/stats`
+- **`apply_patch`** — atomic single- and multi-file unified-diff & `*** Begin Patch` patching with fuzzy whitespace tolerance
+- **Telemetry & opt-in forensic logging** — TTFT, turn/tool timings, USD cost per turn, and opt-in audit logs (`COREX_FORENSIC_LOG=1`)
+- **Silent sudo / AskPass** — native non-blocking auth
+- **MCP support** — connect local stdio and remote HTTP/SSE tools (databases, GitHub, Docker, Stitch, etc.)
+- **Browser control** — works in tabs of your own browser through the [Corex Browser Bridge](https://chromewebstore.google.com/detail/pgbencaoenigjeekljfindfeaolenaip) extension (Linux, macOS, and Windows)
+- **Copy & export** — `⧉ copy` on every code block (`Alt+Y` for the last one), `/export` to Markdown, text or HTML in `~/.corex/exports/`
 
 ---
 
 ## Current Status
 
-- **Version:** `0.16.1` (actively developed)
+- **Version:** `0.17.0` (actively developed)
 - **License:** GNU AGPLv3 (`AGPL-3.0-only`) with dual-licensing options
-- **Platforms:** Linux, macOS, Windows
+- **Platforms:** Linux (x86_64, ARM64), macOS (Apple Silicon, Intel), Windows (x86_64), Android (Termux aarch64)
 
 ---
 
@@ -127,12 +127,14 @@ Corex stores all its configuration and data in **`~/.corex/`** (in your home dir
 
 |File / Path | Purpose |
 |:--- | :--- |
-|`~/.corex/settings.json` | API key, base URL, default model |
+|`~/.corex/settings.json` | Global settings: provider, base URL, default model, allowed commands, MCP servers, hooks |
+|System keyring / `~/.corex/state/credentials.json` | API keys (system keyring by default; mode-600 file where no keyring answers or with `COREX_KEYRING=0`) |
 |`~/.corex/flash_settings.json` | DeepSeek Flash reasoning (`off` / `low` / `high` / `max`, default `high`) and temperature, which DeepSeek only applies with reasoning `off` |
 |`~/.corex/pro_settings.json` | Deep reasoning configuration for DeepSeek-V4-Pro |
-|`~/.corex/logs/` | Forensic audit logs (`corex-forensic-YYYY-MM-DD.log`) |
-|`~/.corex/SYSTEM.md`, `~/.corex/COREX.md` | Global instructions (applies to all projects) |
+|`~/.corex/logs/` | Task/subagent logs and opt-in forensic audit logs (`COREX_FORENSIC_LOG=1`, `corex-forensic-YYYY-MM-DD.log`) |
+|`~/.corex/SYSTEM.md`, `~/.corex/COREX.md` | Global instructions and saved notes (applies to all projects) |
 |`./.corex/SYSTEM.md`, `./COREX.md`, `./AGENTS.md`, `./DEEPSEEK.md` | Project instructions (per working directory) |
+|`~/.corex/state/projects/…/MEMORY.md` | Private per-project notes (never inside the repository) |
 
 All instruction files found are loaded; `/memory list` shows which ones are in use.
 

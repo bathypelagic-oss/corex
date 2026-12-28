@@ -14,7 +14,7 @@
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "corex";
-          version = "0.15.0";
+          version = "0.17.0";
 
           src = ./.;
 
@@ -39,7 +39,7 @@
           '';
 
           meta = with pkgs.lib; {
-            description = "High-performance autonomous terminal agent for DeepSeek API & local LLMs";
+            description = "Ultra-fast, native Rust autonomous AI terminal agent for DeepSeek, Gemini, Claude, OpenAI & Local LLMs";
             homepage = "https://github.com/bathypelagic-oss/corex";
             license = licenses.agpl3Only;
             mainProgram = "cx";

@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a reproducible bug or unexpected behavior in Corex
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `cx ...`
+        2. Type `...`
+        3. Observe error
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Corex version
+      description: Output of `cx --version` or `/info`
+      placeholder: e.g. cx 0.17.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, architecture, and terminal
+      placeholder: e.g. Arch Linux x86_64, Kitty 0.40, tmux 3.5
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and model (if relevant)
+      placeholder: e.g. DeepSeek (deepseek-flash), Local (llama-server)
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output or logs
+      description: Paste any error message or redacted snippet from `~/.corex/logs/` (never paste API keys or passwords).
+      render: text
+    validations:
+      required: false

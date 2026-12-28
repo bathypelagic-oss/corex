@@ -46,7 +46,7 @@ cx -l                          # Short alias for --list-sessions
 
 |Command | Description |
 |:--- | :--- |
-|`/model` | Open the interactive model selector (Cloud / Local across 15 providers). `↑↓` select, `Tab` switches pane, `←→` adjusts a setting (temperature, reasoning, save; temperature is hidden where the model ignores it: Claude 4.7+/5.x, OpenAI o-series and DeepSeek Flash unless reasoning is `off`; it stays within the provider's range, 0–1 for Claude and Mistral), `Enter` uses the highlighted model from the models or settings pane, `E` edits the provider's key, `Esc` closes |
+|`/model` | Open the interactive model selector (Cloud / Local across 11 built-in providers). `↑↓` select, `Tab` switches pane, `←→` adjusts a setting (temperature, reasoning, save; temperature is hidden where the model ignores it: Claude 4.7+/5.x, OpenAI o-series and DeepSeek Flash unless reasoning is `off`; it stays within the provider's range, 0–1 for Claude and Mistral), `Enter` uses the highlighted model from the models or settings pane, `E` edits the provider's key, `Esc` closes |
 |`/key [api_key]` | Configure or update the API key for the active provider (kept in the system keyring, not in `settings.json`) |
 |`/auth [api_key]` | Alias for `/key` |
 
@@ -90,7 +90,7 @@ You can also launch directly into Fleet mode from the CLI via `cxs` (or `cx flee
 |`/memory` / `/memory list` | List the instruction files loaded into the prompt (`SYSTEM.md`, `COREX.md`, `AGENTS.md`, `DEEPSEEK.md`), in order, with size and truncation |
 |`/memory show` | Show the exact memory block the model receives |
 |`/memory add <text>` | Save a personal note to `~/.corex/COREX.md` (applies in every project) |
-|`/memory add --project <text>` | Save a private note about this project (`~/.corex/projects/…/MEMORY.md`, never committed) |
+|`/memory add --project <text>` | Save a private note about this project (`~/.corex/state/projects/…/MEMORY.md`, never committed) |
 |`/memory reload` | Reload the instruction files after editing one (alias: `/memory refresh`) |
 
 |`/directory add <path>[,<path>]` | Let the agent read another directory without confirmation for this session (alias: `/dir`); writing there still asks |
@@ -98,7 +98,7 @@ You can also launch directly into Fleet mode from the CLI via `cxs` (or `cx flee
 
 For larger changes, edit the files directly (see the `corex-config` skill for the load order). Type `@` in the prompt to pick a workspace file or directory from a list (↑/↓, Tab or Enter to insert).
 
-Corex also auto-compacts at **80% of the model's context window** by default (configurable via `compact_threshold_tokens` in `~/.corex/settings.json`).
+Corex also auto-compacts at **80% of the model's context window** by default (on DeepSeek, capped at **320k** for `deepseek-flash` and **160k** for `deepseek-v4-pro` unless `context_window_tokens` or `/context-limit` is set; configurable via `compact_threshold_tokens` in `~/.corex/settings.json`).
 
 ---
 
