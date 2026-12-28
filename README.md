@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
 <p align="center">
-  <img src="assets/corex-demo.gif" alt="Corex v0.16.1 running cargo test, patching CIDR bugs, adding --json, and passing tests in Rust" width="100%" />
+  <img src="assets/corex-demo.gif" alt="Corex v0.17.0 running cargo test, patching CIDR bugs, adding --json, and passing tests in Rust" width="100%" />
 </p>
 
 ---
@@ -40,7 +40,7 @@
 Unlike traditional terminal assistants built on Node.js or Python runtimes, Corex is engineered from the ground up in pure Rust. It starts in about 1.7 ms (`cx --version`), draws its first frame in about 11.6 ms, lists hundreds of saved sessions in ~7.7 ms, ships as one native binary per platform, and idles at about 17.5 MB of resident memory (see [Performance & Resource Footprint](#performance--resource-footprint) for the measurements).
 
 > [!NOTE]
-> **Release Status:** Active Development (`v0.16.1`). Corex is moving quickly towards `v1.0` stabilization. APIs, internal interfaces, and CLI flags are continuously refined. Community feedback and contributions are welcome!
+> **Release Status:** Active Development (`v0.17.0`). Corex is moving quickly towards `v1.0` stabilization. APIs, internal interfaces, and CLI flags are continuously refined. Community feedback and contributions are welcome!
 
 ---
 
